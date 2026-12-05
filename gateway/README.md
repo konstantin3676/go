@@ -5,57 +5,35 @@ Gateway предоставляет HTTP API для бюджетов, расхо�
 
 ## Инициализация и зависимости
 
-Gateway получает готовый `ledger.Service` через фабрику `ledger.New(ctx)`:
+Gateway подключается к отдельному процессу Ledger по `LEDGER_ADDR` и ждёт до
+10 секунд ответа `SERVING` от gRPC health check. При ошибке запуска Gateway
+завершается. `GET /ping` проверяет только HTTP-процесс Gateway.
 
-```go
-svc, closeFn, err := ledger.New(startupCtx)
-if err != nil {
-    return fmt.Errorf("initialize Ledger: %w", err)
-}
-defer closeFn()
-
-handler := api.LoggingMiddleware(api.TimeoutMiddleware(timeout, api.NewHandler(svc).Routes()))
-```
-
-Этот код находится в функции `run`; ошибка возвращается в `main`, логируется,
-и процесс завершается. На инициализацию выделено 10 секунд.
-Конфигурация, `sql.Open`, PostgreSQL, Redis и сборка репозиториев скрыты в Ledger.
-Gateway не импортирует драйверы БД и пакеты репозиториев и не запускает миграции.
-Отдельный процесс Ledger для работы Gateway не требуется.
-
-Обработчики вызывают методы сервиса с `r.Context()`.
-Валидацию сущностей и бюджетное правило выполняет сервис, HTTP-слой отвечает
-за JSON, параметры запроса и отображение ошибок: `400` — валидация,
-`409` — превышение бюджета, `500` — внутренняя ошибка,
-`504` — таймаут или отмена операции.
+Обработчики `/api/*` передают `r.Context()` в gRPC-клиент из `ledger/v1`.
+Пакетный импорт использует один вызов `ImportTransactions`. Контракт находится в
+[`proto/ledger/v1/ledger.proto`](../proto/ledger/v1/ledger.proto).
+Валидацию сущностей и бюджетное правило выполняет Ledger. Gateway отвечает
+за JSON, параметры запроса и преобразование ошибок: `InvalidArgument` → `400`,
+`FailedPrecondition` или `Aborted` → `409`, `DeadlineExceeded` → `504`,
+остальные статусы RPC → `500`. Отмена HTTP-контекста также даёт `504`.
 Формат ошибки: `{"error":"описание ошибки"}`.
 
 ## Запуск
 
-Основной способ запуска описан в [корневом README](../README.md#запуск-через-docker-compose):
-запустите PostgreSQL и Redis, примените миграции Goose, затем запустите Gateway.
-
-Для локального запуска через Go подготовьте [PostgreSQL и Redis](../README.md#postgresql-и-redis-для-локального-запуска-без-compose),
-затем выполните из корня репозитория:
+Для [запуска через Compose](../README.md#запуск-через-docker-compose) поднимите
+PostgreSQL, примените `make migrate-up` и выполните `make compose-up`.
+Для [запуска без Compose](../README.md#локальный-запуск-сервисов-без-compose)
+сначала запустите Ledger, затем выполните из корня репозитория:
 
 ```bash
-export DATABASE_URL='postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable'
-export REDIS_ADDR=localhost:6379
-export REDIS_DB=0
-export REDIS_PASSWORD=''
-
-goose -dir ./ledger/migrations postgres "$DATABASE_URL" up
-
-cd gateway
-go run .
+LEDGER_ADDR=localhost:50051 go -C gateway run .
+curl -fsS http://localhost:8080/ping # в другом терминале: pong
 ```
 
-Gateway доступен на `http://localhost:8080`. Команда
-`curl -fsS http://localhost:8080/ping` должна вывести `pong`.
-
-PostgreSQL и Redis должны быть доступны до запуска. При ошибке подключения
-сервер не стартует. SIGINT/SIGTERM запускает остановку HTTP-сервера с ожиданием
-текущих запросов до 5 секунд, после чего освобождаются ресурсы Ledger.
+`LEDGER_ADDR` по умолчанию — `localhost:50051` (`ledger:50051` в Compose
+с настройками по умолчанию), `GATEWAY_PORT` — `8080`, `REQUEST_TIMEOUT` — `2s`.
+При SIGINT/SIGTERM Gateway ждёт до 5 секунд завершения текущих HTTP-запросов,
+затем закрывает gRPC-соединение. Для запуска на VM см. [README_DEPLOY.md](README_DEPLOY.md).
 
 ## Проверка API
 
@@ -83,7 +61,7 @@ curl 'http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30'
 curl 'http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30'
 ```
 
-Превышающая лимит транзакция возвращает `409 Conflict`. Списки бюджетов
+Превышающая лимит транзакция возвращает `409 Conflict`. Если включён Redis, списки бюджетов
 кешируются в Redis на 20 секунд и кеш сбрасывается при изменении бюджета.
 Повторный запрос отчёта в течение 30 секунд получает результат из Redis.
 
@@ -119,8 +97,9 @@ REQUEST_TIMEOUT=2s go run .
 {"error":"request timed out or canceled"}
 ```
 
-Отмена кооперативная: SQL и вычисления используют контекст, перед ответом
-завершаются работники и heartbeat. Ответы буферизуются, чтобы не отправлять
+Отмена передаётся Ledger через gRPC: SQL и вычисления используют контекст RPC,
+Ledger дожидается завершения работников и heartbeat при расчёте отчёта.
+Ответы HTTP буферизуются, чтобы не отправлять
 частичный JSON после дедлайна. Закрывшему соединение клиенту доставить `504`
 невозможно, но его контекст всё равно отменяет работу.
 
@@ -138,6 +117,5 @@ go vet ./...
 go build ./...
 ```
 
-API-тесты внедряют тестовый `ledger.Service`; PostgreSQL, Redis и сброс
-глобального состояния им не нужны. Проверяются DTO, передача контекста,
+API-тесты внедряют подменный gRPC-клиент. Проверяются DTO, передача контекста,
 коды ответов, валидация дат, формат отчёта, таймаут и ошибки отмены контекста.

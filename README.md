@@ -2,8 +2,11 @@
 
 Репозиторий содержит два Go-модуля:
 
-- `gateway` — HTTP-шлюз для учёта расходов;
-- `ledger` — сервис учёта расходов (доменная логика).
+- `gateway` — HTTP-шлюз и gRPC-клиент;
+- `ledger` — отдельный gRPC-сервис учёта расходов с доступом к PostgreSQL.
+
+Gateway направляет запросы к `/api/*` в Ledger по gRPC. Ledger хранит данные
+в PostgreSQL и может использовать Redis как кеш. `GET /ping` проверяет сам Gateway.
 
 ## Структура и слои
 
@@ -11,10 +14,12 @@
 ledger/
 ├── api.go                     # публичные типы, ошибки и интерфейс Service
 ├── app.go                     # публичная фабрика ledger.New(ctx)
-├── cmd/                       # отдельный запуск проверки подключений Ledger
+├── cmd/                       # запуск gRPC-сервера Ledger
+├── ledger/v1/                  # сгенерированный gRPC-пакет Ledger
 ├── internal/
 │   ├── domain/                # сущности, Validate и контракты репозиториев
 │   ├── service/               # бизнес-правила бюджетов, транзакций и отчётов
+│   ├── grpcserver/             # protobuf ↔ домен, отображение ошибок
 │   ├── repository/
 │   │   ├── pg/                # PostgreSQL и SQL-запросы
 │   │   ├── cached/            # Redis-декораторы репозиториев
@@ -22,8 +27,10 @@ ledger/
 │   └── app/                   # окружение, подключения и сборка зависимостей
 └── migrations/                # миграции Goose, запускаемые отдельно
 gateway/
-├── main.go                    # получение сервиса и запуск HTTP-сервера
-└── internal/api/              # обработчики, DTO, ответы и middleware
+├── main.go                    # подключение к Ledger и запуск HTTP-сервера
+├── internal/api/              # обработчики, DTO, ответы и middleware
+└── ledger/v1/                 # локальный сгенерированный gRPC-пакет Gateway
+proto/ledger/v1/ledger.proto    # общий контракт gRPC
 ```
 
 Направление зависимостей:
@@ -32,103 +39,85 @@ gateway/
 - сервис использует только доменные сущности и интерфейсы репозиториев;
 - PostgreSQL-репозитории реализуют эти интерфейсы, Redis-декораторы добавляют кеш;
 - слой `internal/app` знает о реализациях и собирает сервис;
-- Gateway импортирует публичный пакет `ledger`, но не SQL-драйверы и репозитории.
-
-Gateway и Ledger — разные Go-модули, поэтому Gateway не импортирует
-`ledger/internal/*`. Корневой пакет `ledger` предоставляет псевдонимы доменных
-типов, ошибок и интерфейса сервиса, не раскрывая реализации хранения.
+- каждый Go-модуль импортирует свой сгенерированный пакет; Gateway связывается
+  с Ledger только по gRPC.
 
 При добавлении транзакции сервис сначала вызывает `Validate()`, затем получает
 бюджет и сумму расходов по категории. Равенство лимиту разрешено, превышение
 возвращает `ErrBudgetExceeded` без сохранения записи. Если бюджет не задан,
 расход разрешён. Репозитории не выполняют эти бизнес-проверки.
 
-### Инициализация в Gateway
-
-Фрагмент функции `run` из `gateway/main.go`:
-
-```go
-startupCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-svc, closeFn, err := ledger.New(startupCtx)
-cancel()
-if err != nil {
-    return fmt.Errorf("initialize Ledger: %w", err)
-}
-defer closeFn()
-
-handler := api.LoggingMiddleware(api.TimeoutMiddleware(timeout, api.NewHandler(svc).Routes()))
-```
-
-Фабрика читает окружение, проверяет PostgreSQL через `PingContext(ctx)` и
-возвращает `(ledger.Service, func() error, error)`. Redis подключается при
-первом обращении к кешу; при его недоступности чтение идёт из PostgreSQL.
-При частичной ошибке уже открытые ресурсы закрываются; Gateway логирует ошибку
-и завершается без запуска HTTP-сервера. Миграции фабрика не запускает.
-Функцию закрытия можно безопасно вызвать повторно.
-
-Обработчики получают сервис через конструктор и передают ему `r.Context()`.
-Ошибки валидации сервиса отображаются в HTTP `400`, превышение бюджета — в `409`,
-ошибки хранения — в `500`. DTO бюджетов и транзакций и формат ошибок не изменены.
-
-Отмена операции и истечение контекста запроса возвращают `504` в едином формате
-JSON. `timeout` читается из `REQUEST_TIMEOUT`, по умолчанию — 2 секунды.
+Ledger даёт подключению к PostgreSQL до 10 секунд. Gateway даёт до 10 секунд
+проверке готовности Ledger через gRPC health check, затем запускает HTTP-сервер.
+Каждый обработчик передаёт `r.Context()` в gRPC, включая дедлайн из middleware.
+Пакетный импорт отправляется одним `ImportTransactions`; воркеры работают в Ledger.
 
 ## Требования
 
 - Go 1.25 или новее
 - PostgreSQL 14 или новее
 - Redis 7 или новее (необязательный кеш)
-- Goose для миграций
+- Docker и Compose с поддержкой `up --wait` для запуска в контейнерах
+- Make и Goose для миграций с хоста
 
 ## Запуск через Docker Compose
 
-Понадобятся Docker с BuildKit и Docker Compose 2.17 или новее (для
-`additional_contexts`). Все команды в этом разделе выполняются из корня
-репозитория. В Compose запускаются PostgreSQL, Redis и Gateway; Ledger
-встроен в Gateway как Go-библиотека и отдельным контейнером не запускается.
+Все команды выполняются из корня репозитория. Если Goose ещё не установлен:
 
-1. Запустите PostgreSQL и дождитесь статуса `healthy`. Для проверки кеша
-   запустите также Redis:
+```bash
+go install github.com/pressly/goose/v3/cmd/goose@latest
+```
 
-   ```bash
-   docker compose up -d --wait db
-   docker compose up -d redis
-   docker compose ps
-   ```
+```bash
+cp .env.example .env             # при необходимости измените значения
+docker compose up -d --wait db   # для первого запуска Compose; готовую БД можно использовать сразу
+make migrate-up                  # миграции проходят до старта Ledger и Gateway
+make compose-up                  # db + ledger + gateway
+curl -fsS http://localhost:8080/ping
+curl -fsS http://localhost:8080/api/transactions
+```
 
-   Если порт `5432` уже занят, перед запуском задайте `export DB_HOST_PORT=15432`.
-   Это меняет только порт на хосте; внутри сети Compose PostgreSQL по-прежнему
-   доступен как `db:5432`.
+Для поэтапной проверки после миграций выполните `docker compose up -d --build ledger`,
+затем `docker compose up -d --build --wait gateway`. В `docker compose logs ledger gateway`
+ищите `Ledger gRPC server listening on :50051` и `Gateway connected to Ledger at ledger:50051`.
+`make logs` показывает поток логов Gateway и PostgreSQL. `make compose-down` останавливает
+стенд и сохраняет том PostgreSQL; `make migrate-down` откатывает последнюю миграцию.
+Для публикации на Linux VM используйте [чек-лист](gateway/README_DEPLOY.md).
 
-2. Примените миграции Goose **с хоста, до запуска Gateway**:
+### Переменные окружения
 
-   ```bash
-   export DATABASE_URL="postgres://postgres:postgres@localhost:${DB_HOST_PORT:-5432}/cashapp?sslmode=disable"
-   goose -dir ./ledger/migrations postgres "$DATABASE_URL" up
-   ```
+| Переменная | Назначение и значение по умолчанию |
+| --- | --- |
+| `DATABASE_URL` | DSN для Goose на хосте и для Ledger при запуске напрямую. Пример: `postgres://postgres:postgres@127.0.0.1:5432/cashapp?sslmode=disable`. |
+| `LEDGER_DATABASE_URL` | DSN внутри Compose; контейнер Ledger получает его как `DATABASE_URL`. По умолчанию `postgres://postgres:postgres@db:5432/cashapp?sslmode=disable`. |
+| `DB_HOST_PORT` | Порт PostgreSQL на `127.0.0.1` хоста, `5432`. При изменении обновите порт и в `DATABASE_URL`. Внутри сети порт остаётся `5432`. |
+| `LEDGER_PORT` | Порт gRPC-сервера Ledger, `50051`; Compose не публикует его наружу. |
+| `LEDGER_ADDR` | Адрес gRPC для Gateway: `ledger:<LEDGER_PORT>` в Compose, `localhost:50051` при запуске напрямую. |
+| `GATEWAY_PORT` | Порт HTTP-сервера, `8080`. |
+| `GATEWAY_HOST_PORT` | Порт HTTP на хосте при запуске через Compose, `8080`. |
+| `REQUEST_TIMEOUT` | Дедлайн HTTP-запроса в формате Go duration, `2s`. |
+| `REDIS_ADDR`, `REDIS_DB`, `REDIS_PASSWORD` | Необязательные настройки кеша Ledger. Индекс БД — `0`, пароль по умолчанию пуст. |
 
-   Если Goose не установлен: `go install github.com/pressly/goose/v3/cmd/goose@latest`.
+Compose читает `.env`; непустые экспортированные значения имеют приоритет.
+`make migrate-up/down` берут `DATABASE_URL` из окружения или из `.env` в синтаксисе
+shell-присваиваний. У PostgreSQL в Compose — пользователь `postgres`, пароль `postgres`
+и БД `cashapp`. Эти настройки применяются при инициализации пустого тома.
+Чтобы включить Redis в Compose, задайте в `.env` `COMPOSE_PROFILES=cache` и
+`REDIS_ADDR=redis:6379`; без него Ledger читает из PostgreSQL.
 
-3. Соберите и запустите Gateway, затем проверьте healthcheck и `/ping`:
+### Генерация gRPC-кода
 
-   ```bash
-   docker compose up -d --build --wait gateway
-   docker compose ps
-   docker compose exec -T gateway wget -qO- http://localhost:8080/ping
-   curl -fsS http://localhost:8080/ping
-   ```
+Установите `protoc` и Go-плагины, затем запустите генерацию из корня репозитория:
 
-   В `docker compose ps` у Gateway должен быть статус `healthy`; обе команды
-   проверки должны вывести `pong`.
+```bash
+go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
+go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
+make proto
+```
 
-Учебные настройки в `docker-compose.yml`: `POSTGRES_USER=postgres`,
-`POSTGRES_PASSWORD=postgres`, `POSTGRES_DB=cashapp`. Gateway получает
-`DATABASE_URL=postgres://postgres:postgres@db:5432/cashapp?sslmode=disable`
-и `REDIS_ADDR=redis:6379`. Эти значения заданы в Compose: переменные
-`DB_USER`, `DB_PASS` и `DB_NAME` с хоста их не переопределяют. Ledger читает
-`DB_*` только при отсутствии `DATABASE_URL`. PostgreSQL применяет `POSTGRES_*`
-при инициализации пустого тома; изменение этих переменных не меняет учётные
-данные или имя базы в уже существующем томе.
+`make proto` дважды вызывает `protoc` с `paths=source_relative`, чтобы обновить
+локальные пакеты `gateway/ledger/v1` и `ledger/ledger/v1`. Сгенерированные файлы
+хранятся в Git; для обычной сборки `protoc` не требуется.
 
 ### Быстрая проверка API
 
@@ -141,40 +130,26 @@ curl -fsi "$BASE_URL/api/budgets" -H 'Content-Type: application/json' \
   -d "{\"category\":\"$CATEGORY\",\"limit\":1000}"
 curl -fsi "$BASE_URL/api/budgets"
 
-# 201: создать транзакцию; 200: импортировать ещё одну и прочитать обе.
+# 201: создать транзакцию; 200: импортировать одну из двух и прочитать список.
 curl -fsi "$BASE_URL/api/transactions" -H 'Content-Type: application/json' \
   -d "{\"amount\":450,\"category\":\"$CATEGORY\",\"date\":\"2025-09-10\"}"
-curl -fsi "$BASE_URL/api/transactions/bulk" -H 'Content-Type: application/json' \
-  -d "[{\"amount\":50,\"category\":\"$CATEGORY\",\"date\":\"2025-09-11\"}]"
+curl -fsi "$BASE_URL/api/transactions/bulk?workers=2" -H 'Content-Type: application/json' \
+  -d "[{\"amount\":50,\"category\":\"$CATEGORY\",\"date\":\"2025-09-11\"},{\"amount\":-1,\"category\":\"$CATEGORY\"}]"
 curl -fsi "$BASE_URL/api/transactions"
 
 # 200: сумма для новой категории — 500.
 curl -fsi "$BASE_URL/api/reports/summary?from=2025-09-10&to=2025-09-11"
 ```
 
-Новые записи видны в отчёте сразу, даже если он уже был в кеше.
+Новые записи видны в отчёте сразу, даже если он уже был в кеше. У bulk ожидаются
+`accepted: 1`, `rejected: 1` и ошибка с индексом `1`.
 
-### Сборка образов и отдельный запуск Gateway
-
-Оставьте `db` и `redis` запущенными, а Gateway в Compose остановите, чтобы
-освободить порт `8080`. Сеть `cashcraft_default` создаётся при запуске Compose
-с именем проекта по умолчанию (`cashcraft`).
-
-```bash
-docker build --build-context ledger_src=./ledger -t cashcraft-gateway:local ./gateway
-docker build -t cashcraft-ledger:local ./ledger
-
-docker compose stop gateway
-docker run --rm -d --name cashcraft-gateway-local --network cashcraft_default \
-  -p 8080:8080 \
-  -e 'DATABASE_URL=postgres://postgres:postgres@db:5432/cashapp?sslmode=disable' \
-  -e REDIS_ADDR=redis:6379 \
-  cashcraft-gateway:local
-curl -fsS http://localhost:8080/ping
-
-docker stop cashcraft-gateway-local
-docker compose down  # Именованный том с данными PostgreSQL сохраняется.
-```
+Чтобы проверить зависимость API от gRPC на локальном стенде, выполните
+`docker compose stop ledger`. `/ping` продолжит возвращать `200`.
+Повторите `GET /api/transactions`: пока gRPC обнаруживает потерю соединения,
+запрос может дойти до дедлайна (`504`); после обнаружения недоступности Ledger
+Gateway вернёт `500`. Выполните `docker compose start ledger` и снова запросите
+список: после восстановления gRPC-соединения Gateway вернёт `200` без перезапуска.
 
 ## PostgreSQL и Redis для локального запуска без Compose
 
@@ -216,46 +191,29 @@ goose -dir ./ledger/migrations postgres "$DATABASE_URL" up
 goose -dir ./ledger/migrations postgres "$DATABASE_URL" down
 ```
 
-## Локальный запуск Gateway
+## Локальный запуск сервисов без Compose
 
-Из корня репозитория выполните:
-
-```bash
-cd gateway
-go run .
-```
-
-Сервер будет доступен на порту `8080`. Для HTTP API достаточно запустить
-PostgreSQL и Gateway. Redis ускоряет чтение, а Ledger работает внутри Gateway
-как Go-библиотека.
-
-На инициализацию выделено 10 секунд. При SIGINT/SIGTERM Gateway прекращает
-принимать запросы, ждёт завершения текущих до 5 секунд и закрывает ресурсы Ledger.
-
-## Отдельный запуск Ledger (необязательно)
-
-Из корня репозитория выполните:
+После запуска PostgreSQL и применения миграций запустите сервисы в двух терминалах
+из корня репозитория (`DATABASE_URL` на хосте должен быть экспортирован для Ledger):
 
 ```bash
-cd ledger
-go run ./cmd
+# Терминал 1
+go -C ledger run ./cmd
 ```
 
-Ledger при запуске проверяет подключение к PostgreSQL и оставляет сервис
-запущенным до получения SIGINT/SIGTERM.
-
-```text
-[... ] Ledger connected to PostgreSQL
-[... ] Ledger service started
+```bash
+# Терминал 2
+LEDGER_ADDR=localhost:50051 go -C gateway run .
 ```
 
-Gateway использует тот же пакет Ledger и те же PostgreSQL/Redis. HTTP-контракты
-Gateway остаются прежними, данные сохраняются при перезапуске. Автоматического
-перехода на память при недоступной БД нет: in-memory репозитории нужны только тестам.
+Gateway будет доступен на порту `8080`. `make build` собирает те же приложения
+в `bin/ledger` и `bin/gateway`. При SIGINT/SIGTERM сервисы дают активным запросам
+до 5 секунд на завершение.
 
 ## Проверка проектов
 
-Gateway и Ledger являются независимыми Go-модулями, поэтому проверяются отдельно:
+`make test` запускает `go test ./...` в каждом из двух независимых Go-модулей.
+Проверки можно запустить отдельно:
 
 ```bash
 cd gateway
@@ -295,7 +253,7 @@ HTML-отчёт будет сохранён в `cover.html` соответств
 - параллельный запуск расчётов, отмена работников и завершение heartbeat
   проверяются отдельными тестами; `-race` проверяет доступ к результатам;
 - тесты фабрики проверяют сборку, отмену контекста и закрытие ресурсов;
-- API-тесты внедряют тестовый `ledger.Service`, без глобального состояния и `Reset()`.
+- API-тесты внедряют подменный gRPC-клиент, проверяя DTO, контекст и HTTP-статусы.
 
 Эти тесты не заменяют интеграционную проверку реального PostgreSQL. Ручной
 сценарий с реальными зависимостями приведён ниже.
@@ -326,7 +284,7 @@ REQUEST_TIMEOUT=50ms go run .
 Контекст передаётся через `r.WithContext(ctx)` в обработчики и далее в Ledger,
 PostgreSQL (`QueryContext`, `QueryRowContext`, `ExecContext`) и Redis. При отмене
 расчёт прекращается, метод дожидается работников и завершения heartbeat.
-Ответ буферизуется до завершения обработчика: после истечения дедлайна клиент
+Ответ буферизуется до завершения HTTP-обработчика: после истечения дедлайна клиент
 не получит частичный JSON или случайный `200`.
 
 Отмена кооперативная: middleware не убивает Go-горутину принудительно,
@@ -353,12 +311,12 @@ PostgreSQL (`QueryContext`, `QueryRowContext`, `ExecContext`) и Redis. При �
 
 ### Коды ошибок
 
-| Код | Ситуация                                           |
-| --- | -------------------------------------------------- |
-| 400 | Ошибка валидации или некорректное тело запроса     |
-| 409 | Превышение бюджета                                 |
-| 500 | Внутренняя ошибка сервера                          |
-| 504 | Таймаут запроса или отмена операции через контекст |
+| HTTP | gRPC | Ситуация |
+| --- | --- | --- |
+| 400 | `InvalidArgument` | Ошибка валидации. Некорректное тело запроса или параметры Gateway также возвращают `400`. |
+| 409 | `FailedPrecondition`, `Aborted` | Превышение бюджета. |
+| 504 | `DeadlineExceeded` | Дедлайн RPC. Middleware также возвращает `504` при дедлайне или отмене HTTP-запроса. |
+| 500 | `Internal`, `Unavailable` и прочие | Внутренняя ошибка или недоступный Ledger. |
 
 ### Примеры cURL
 
@@ -426,9 +384,9 @@ curl -i -X POST 'http://localhost:8080/api/transactions/bulk' \
   -H 'Content-Type: application/json' -d '[]'
 ```
 
-При таймауте или отмене Gateway возвращает `504` с прежним JSON
-`{"error":"request timed out or canceled"}`. Ledger возвращает частичную сводку
-вызывающему коду; уже сохранённые транзакции не откатываются. Не повторяйте
+При таймауте или отмене HTTP-запроса Gateway возвращает `504` с JSON
+`{"error":"request timed out or canceled"}`. Частичная сводка не передаётся через
+неуспешный RPC; уже сохранённые транзакции не откатываются. Не повторяйте
 весь пакет после `504` без проверки записей: повторный запрос может создать дубли.
 
 **Ошибка валидации (400):**
@@ -557,12 +515,12 @@ curl 'http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-30'
 Готовый результат кешируется в Redis на 30 секунд. После успешной записи расхода
 все диапазоны отчётов инвалидируются, в том числе при импорте. Список бюджетов
 кешируется на 20 секунд и инвалидируется после успешного изменения бюджета.
-Если Redis недоступен, Ledger возвращает данные из PostgreSQL. Gateway преобразует
-массив записей отчёта в объект категорий при формировании HTTP-ответа.
+Если Redis недоступен, Ledger возвращает данные из PostgreSQL. Ledger формирует
+карту сумм для gRPC-ответа, а Gateway сериализует её в HTTP JSON.
 
 ## Проверка сценария задания
 
-После применения миграций и запуска PostgreSQL, Redis и Gateway выполните
+После применения миграций и запуска PostgreSQL, Ledger и Gateway выполните
 в отдельном терминале. Используется новая категория для каждого запуска;
 сценарий добавляет тестовые данные и не очищает существующие таблицы.
 
@@ -631,12 +589,12 @@ Ctrl+C и снова выполните `go run .` из каталога `gatewa
 
 ### Проверка таймаута и остановки heartbeat
 
-Сценарий изменения `REQUEST_TIMEOUT` ниже рассчитан на [локальный запуск Gateway](#локальный-запуск-gateway):
-текущий Compose не передаёт эту переменную с хоста в контейнер Gateway.
+1. Выполните запрос отчёта из примера выше: ожидаются `200` и суммы по категориям.
+   Для проверки дедлайна и периодического heartbeat используйте таймаут `2s`:
 
-1. С таймаутом `2s` выполните запрос отчёта из примера выше: ожидаются `200`
-   и суммы по категориям. Затем остановите Gateway и запустите
-   `REQUEST_TIMEOUT=50ms go run .` из каталога `gateway`.
+   ```bash
+   REQUEST_TIMEOUT=2s docker compose up -d --wait gateway
+   ```
 2. Для воспроизводимого таймаута нужна задержка: быстрый запрос, особенно из
    Redis, может успеть даже за 1 мс. На **локальной учебной БД**, в отдельном
    терминале откройте psql и временно заблокируйте чтение таблицы:
@@ -645,7 +603,7 @@ Ctrl+C и снова выполните `go run .` из каталога `gatewa
    docker exec -it cashcraft-postgres psql -U postgres -d cashapp
    ```
 
-   Если Gateway подключён к базе из Compose, откройте `psql` в ней:
+   Если Ledger подключён к базе из Compose, откройте `psql` в ней:
 
    ```bash
    docker compose exec db psql -U postgres -d cashapp
@@ -666,15 +624,16 @@ Ctrl+C и снова выполните `go run .` из каталога `gatewa
    curl -i 'http://localhost:8080/api/reports/summary?from=2025-09-01&to=2025-09-29'
    ```
 
-   Ожидается `504` с `{"error":"request timed out or canceled"}`. В журнале:
+   Ожидается `504` с `{"error":"request timed out or canceled"}`. В журнале
+   `docker compose logs ledger` ищите сообщения:
 
    ```text
-   report heartbeat stopped; calculation interrupted (ctx.Done): context deadline exceeded
+   report calculation in progress
+   report heartbeat stopped; calculation interrupted (ctx.Done): context canceled
    ```
 
-   При таймауте 50 мс сообщение раз в 400 мс может не успеть появиться — это
-   нормально. Чтобы увидеть периодический heartbeat, запустите запрос с `2s`
-   и удерживайте блокировку дольше 400 мс.
+   Ledger может указать `context deadline exceeded` вместо `context canceled`,
+   если дедлайн RPC сработает раньше, чем придёт отмена от Gateway.
 
 4. В терминале psql проверьте отсутствие оставшихся ожидающих SQL-запросов:
 
@@ -694,8 +653,8 @@ Ctrl+C и снова выполните `go run .` из каталога `gatewa
    \q
    ```
 
-5. Повторите запрос без блокировки — ожидается `200`. Остановите Gateway и
-   верните разумный таймаут: `REQUEST_TIMEOUT=2s go run .` либо уберите переменную.
+5. Верните обычный таймаут командой `docker compose up -d --wait gateway`
+   (значение будет взято из `.env`) и повторите запрос без блокировки — ожидается `200`.
 
 Завершение всех работников до возврата и остановка heartbeat дополнительно
 проверяются автоматическими тестами, включая `go test -race ./...`.

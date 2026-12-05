@@ -38,17 +38,15 @@ func newWithConfig(ctx context.Context, cfg config, openDB func(string, string) 
 		Addr:                  cfg.redisAddr,
 		Password:              cfg.redisPassword,
 		DB:                    cfg.redisDB,
+		MaxRetries:            -1,
+		DialerRetries:         1,
 	})
-	if err := client.Ping(ctx).Err(); err != nil {
-		_ = client.Close()
-		_ = db.Close()
-		return nil, nil, fmt.Errorf("ping Redis: %w", err)
-	}
 
+	reports := cached.NewReportRepository(service.NewReportCalculator(pg.NewReportRepository(db)), client)
 	svc := service.New(
 		cached.NewBudgetRepository(pg.NewBudgetRepository(db), client),
-		pg.NewTransactionRepository(db),
-		cached.NewReportRepository(service.NewReportCalculator(pg.NewReportRepository(db)), client),
+		cached.NewTransactionRepository(pg.NewTransactionRepository(db), reports),
+		reports,
 	)
 	var once sync.Once
 	var closeErr error

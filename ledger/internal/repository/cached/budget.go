@@ -2,7 +2,6 @@ package cached
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"ledger/internal/domain"
@@ -13,25 +12,22 @@ import (
 const budgetsKey = "budgets:all"
 
 type BudgetRepository struct {
-	source domain.BudgetRepository
-	client *redis.Client
+	source  domain.BudgetRepository
+	client  *redis.Client
+	version *cacheVersion
 }
 
 var _ domain.BudgetRepository = (*BudgetRepository)(nil)
 
 func NewBudgetRepository(source domain.BudgetRepository, client *redis.Client) *BudgetRepository {
-	return &BudgetRepository{source: source, client: client}
+	return &BudgetRepository{source: source, client: client, version: newCacheVersion()}
 }
 
 func (r *BudgetRepository) Upsert(ctx context.Context, budget domain.Budget) error {
 	if err := r.source.Upsert(ctx, budget); err != nil {
 		return err
 	}
-	if r.client != nil {
-		if err := r.client.Del(ctx, budgetsKey).Err(); err != nil {
-			return fmt.Errorf("invalidate budgets cache: %w", err)
-		}
-	}
+	r.version.invalidate()
 	return nil
 }
 
@@ -40,17 +36,14 @@ func (r *BudgetRepository) GetByCategory(ctx context.Context, category string) (
 }
 
 func (r *BudgetRepository) List(ctx context.Context) ([]domain.Budget, error) {
-	if result, found, err := readJSON[[]domain.Budget](ctx, r.client, budgetsKey, "budgets"); err != nil {
-		return nil, err
-	} else if found {
+	key := r.version.key(budgetsKey)
+	if result, found := readJSON[[]domain.Budget](ctx, r.client, key, "budgets"); found {
 		return result, nil
 	}
 	result, err := r.source.List(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if err := writeJSON(ctx, r.client, budgetsKey, "budgets", result, 20*time.Second); err != nil {
-		return nil, err
-	}
+	writeJSON(ctx, r.client, key, "budgets", result, 20*time.Second)
 	return result, nil
 }

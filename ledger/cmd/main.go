@@ -28,7 +28,6 @@ func run(ctx context.Context) error {
 	}
 	defer closeFn()
 	log.Println("Ledger connected to PostgreSQL")
-	log.Println("Ledger connected to Redis")
 
 	log.Println("Ledger service started")
 	<-ctx.Done()

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -12,7 +13,6 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/alicebob/miniredis/v2"
-	"github.com/redis/go-redis/v9"
 )
 
 func mockDatabase(t *testing.T) (*sql.DB, sqlmock.Sqlmock) {
@@ -77,7 +77,8 @@ func TestFactoryBuildsWorkingService(t *testing.T) {
 			t.Fatalf("ListBudgets() = %+v, %v", budgets, err)
 		}
 	}
-	if !server.DB(2).Exists("budgets:all") || server.DB(0).Exists("budgets:all") {
+	keys := server.DB(2).Keys()
+	if len(keys) != 1 || !strings.HasPrefix(keys[0], "budgets:all:") || len(server.DB(0).Keys()) != 0 {
 		t.Fatal("budget cache must use the configured Redis database")
 	}
 	mock.ExpectQuery("SELECT DISTINCT category").WithArgs("2025-09-01", "2025-09-30").WillReturnRows(sqlmock.NewRows([]string{"category"}).AddRow("еда"))
@@ -94,8 +95,8 @@ func TestFactoryBuildsWorkingService(t *testing.T) {
 			t.Fatalf("closeFn() = %v", err)
 		}
 	}
-	if _, err := svc.ListBudgets(t.Context()); !errors.Is(err, redis.ErrClosed) {
-		t.Fatalf("Redis must be closed; error = %v", err)
+	if _, err := svc.ListBudgets(t.Context()); err == nil {
+		t.Fatal("service must not serve cached budgets after close")
 	}
 	if err := db.PingContext(t.Context()); err == nil {
 		t.Fatal("PostgreSQL must be closed")
@@ -132,27 +133,109 @@ func TestFactoryPropagatesCanceledContext(t *testing.T) {
 	}
 }
 
-func TestFactoryRedisPingErrorClosesResources(t *testing.T) {
+func TestFactoryWorksWithoutRedis(t *testing.T) {
 	server := miniredis.RunT(t)
-	server.RequireAuth("required-password")
+	addr := server.Addr()
+	server.Close()
 	db, mock := mockDatabase(t)
 	mock.ExpectPing()
-	mock.ExpectClose()
+	svc, closeFn, err := newWithConfig(t.Context(), config{redisAddr: addr}, databaseOpener(t, db, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = closeFn() })
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
+	mock.ExpectQuery("SELECT category, limit_amount").WillReturnRows(sqlmock.NewRows([]string{"category", "limit_amount"}).AddRow("еда", 500))
+	if budgets, err := svc.ListBudgets(ctx); err != nil || len(budgets) != 1 || budgets[0].Limit != 500 {
+		t.Fatalf("ListBudgets() = %+v, %v", budgets, err)
+	}
+	mock.ExpectQuery("SELECT DISTINCT category").WithArgs("2025-09-01", "2025-09-30").WillReturnRows(sqlmock.NewRows([]string{"category"}).AddRow("еда"))
+	mock.ExpectQuery("SELECT COALESCE").WithArgs("еда", "2025-09-01", "2025-09-30").WillReturnRows(sqlmock.NewRows([]string{"amount"}).AddRow(100))
+	if report, err := svc.GetReportSummary(ctx, "2025-09-01", "2025-09-30"); err != nil || len(report) != 1 || report[0].Amount != 100 {
+		t.Fatalf("GetReportSummary() = %+v, %v", report, err)
+	}
+	mock.ExpectClose()
+}
+
+func TestSlowRedisLeavesTimeForPostgres(t *testing.T) {
+	// Connections succeed, but no server reads commands or responds.
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+
+	db, mock := mockDatabase(t)
+	mock.ExpectPing()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	svc, closeFn, err := newWithConfig(ctx, config{redisAddr: listener.Addr().String()}, databaseOpener(t, db, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = closeFn() })
+	mock.ExpectQuery("SELECT category, limit_amount").WillReturnRows(sqlmock.NewRows([]string{"category", "limit_amount"}).AddRow("еда", 500))
+	if budgets, err := svc.ListBudgets(ctx); err != nil || len(budgets) != 1 || budgets[0].Limit != 500 || ctx.Err() != nil {
+		t.Fatalf("ListBudgets() = %+v, %v; context error = %v", budgets, err, ctx.Err())
+	}
+	mock.ExpectClose()
+}
+
+func TestTransactionsInvalidateReportRanges(t *testing.T) {
+	server := miniredis.RunT(t)
+	db, mock := mockDatabase(t)
+	ctx := t.Context()
+	mock.ExpectPing()
 	svc, closeFn, err := newWithConfig(ctx, config{redisAddr: server.Addr()}, databaseOpener(t, db, ""))
-	if svc != nil || closeFn != nil || err == nil || !strings.HasPrefix(err.Error(), "ping Redis:") {
-		t.Fatalf("factory failure: service = %v, closeFn present = %v, error = %v", svc, closeFn != nil, err)
+	if err != nil {
+		t.Fatal(err)
 	}
-	// The Redis client closes its socket synchronously, but the server observes
-	// the disconnect asynchronously.
-	deadline := time.Now().Add(time.Second)
-	for server.CurrentConnectionCount() != 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("Redis connections were not closed after failed startup")
+	t.Cleanup(func() { _ = closeFn() })
+
+	checkReports := func(amount float64, cached bool) {
+		t.Helper()
+		for _, from := range []string{"2025-09-01", "2025-09-10"} {
+			const to = "2025-09-30"
+			if !cached {
+				mock.ExpectQuery("SELECT DISTINCT category").WithArgs(from, to).WillReturnRows(sqlmock.NewRows([]string{"category"}).AddRow("еда"))
+				mock.ExpectQuery("SELECT COALESCE").WithArgs("еда", from, to).WillReturnRows(sqlmock.NewRows([]string{"amount"}).AddRow(amount))
+			}
+			report, err := svc.GetReportSummary(ctx, from, to)
+			if err != nil || len(report) != 1 || report[0].Amount != amount {
+				t.Fatalf("GetReportSummary(%q, %q) = %+v, %v; want amount %v", from, to, report, err, amount)
+			}
 		}
-		time.Sleep(time.Millisecond)
 	}
+	tx := domain.Transaction{Amount: 100, Category: "еда", Date: "2025-09-10"}
+	expectInsert := func() *sqlmock.ExpectedQuery {
+		mock.ExpectQuery("SELECT limit_amount").WithArgs(tx.Category).WillReturnRows(sqlmock.NewRows([]string{"limit_amount"}))
+		return mock.ExpectQuery("INSERT INTO expenses").WithArgs(tx.Amount, tx.Category, "", tx.Date)
+	}
+
+	checkReports(50, false)
+	insertErr := errors.New("insert failed")
+	expectInsert().WillReturnError(insertErr)
+	if _, err := svc.AddTransaction(ctx, tx); !errors.Is(err, insertErr) {
+		t.Fatalf("AddTransaction() error = %v, want %v", err, insertErr)
+	}
+	checkReports(50, true)
+
+	server.SetError("ERR cache unavailable")
+	expectInsert().WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(42))
+	if _, err := svc.AddTransaction(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	server.SetError("")
+	checkReports(150, false)
+
+	expectInsert().WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(43))
+	if summary, err := svc.ImportTransactions(ctx, []domain.Transaction{tx}, 1); err != nil || summary.Accepted != 1 {
+		t.Fatalf("ImportTransactions() = %+v, %v", summary, err)
+	}
+	checkReports(250, false)
+	checkReports(250, true)
+	mock.ExpectClose()
 }
 
 func TestFactoryCloseError(t *testing.T) {

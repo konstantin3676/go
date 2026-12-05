@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -56,22 +55,15 @@ func TestTimeoutAppliesToAllAPIRoutes(t *testing.T) {
 	for _, route := range []struct{ method, path, body string }{
 		{"GET", "/api/transactions", ""},
 		{"POST", "/api/transactions", `{}`},
+		{"POST", "/api/transactions/bulk", `[]`},
 		{"GET", "/api/budgets", ""},
 		{"POST", "/api/budgets", `{}`},
 		{"GET", "/api/reports/summary?from=2025-09-01&to=2025-09-30", ""},
 	} {
 		t.Run(route.method+route.path, func(t *testing.T) {
-			handler := TimeoutMiddleware(-time.Second, NewHandler(&serviceStub{}).Routes())
+			handler := TimeoutMiddleware(-time.Second, NewHandler(&clientStub{}).Routes())
 			response := performJSONRequest(t, handler, route.method, route.path, route.body)
 			requireErrorResponse(t, response, http.StatusGatewayTimeout, timeoutMessage)
 		})
-	}
-}
-
-func TestContextServiceErrors(t *testing.T) {
-	for _, err := range []error{context.Canceled, context.DeadlineExceeded} {
-		response := httptest.NewRecorder()
-		writeServiceError(response, fmt.Errorf("repository: %w", err))
-		requireErrorResponse(t, response, http.StatusGatewayTimeout, timeoutMessage)
 	}
 }

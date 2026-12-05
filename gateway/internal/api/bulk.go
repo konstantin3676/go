@@ -7,7 +7,7 @@ import (
 	"net/url"
 	"strconv"
 
-	"ledger"
+	ledgerv1 "gateway/ledger/v1"
 )
 
 const (
@@ -36,19 +36,30 @@ func (h *Handler) HandleImportTransactions(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "expected a JSON array of transactions")
 		return
 	}
-	transactions := make([]ledger.Transaction, len(batch))
+	transactions := make([]*ledgerv1.CreateTransactionRequest, len(batch))
 	for i, req := range batch {
 		if req == nil {
 			writeError(w, http.StatusBadRequest, "expected a JSON array of transactions")
 			return
 		}
-		transactions[i] = req.ToDomain()
+		transactions[i] = req.toProto()
 	}
 
-	summary, err := h.service.ImportTransactions(r.Context(), transactions, workers)
+	summary, err := h.client.ImportTransactions(r.Context(), &ledgerv1.ImportTransactionsRequest{
+		Transactions: transactions,
+		Workers:      int32(workers),
+	})
 	if err != nil {
-		writeServiceError(w, err)
+		writeRPCError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, summary)
+	response := ImportSummary{
+		Accepted: summary.GetAccepted(),
+		Rejected: summary.GetRejected(),
+		Errors:   make([]ImportError, 0, len(summary.GetErrors())),
+	}
+	for _, item := range summary.GetErrors() {
+		response.Errors = append(response.Errors, ImportError{Index: item.GetIndex(), Error: item.GetError()})
+	}
+	writeJSON(w, http.StatusOK, response)
 }

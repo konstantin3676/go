@@ -1,21 +1,23 @@
 package api
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"time"
 
-	"ledger"
+	ledgerv1 "gateway/ledger/v1"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 type Handler struct {
-	service ledger.Service
+	client ledgerv1.LedgerServiceClient
 }
 
-func NewHandler(service ledger.Service) *Handler {
-	return &Handler{service: service}
+func NewHandler(client ledgerv1.LedgerServiceClient) *Handler {
+	return &Handler{client: client}
 }
 
 func (h *Handler) Routes() http.Handler {
@@ -42,9 +44,9 @@ func (h *Handler) HandleCreateTransaction(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	created, err := h.service.AddTransaction(r.Context(), req.ToDomain())
+	created, err := h.client.AddTransaction(r.Context(), req.toProto())
 	if err != nil {
-		writeServiceError(w, err)
+		writeRPCError(w, err)
 		return
 	}
 
@@ -52,12 +54,13 @@ func (h *Handler) HandleCreateTransaction(w http.ResponseWriter, r *http.Request
 }
 
 func (h *Handler) HandleListTransactions(w http.ResponseWriter, r *http.Request) {
-	transactions, err := h.service.ListTransactions(r.Context())
+	listed, err := h.client.ListTransactions(r.Context(), &emptypb.Empty{})
 	if err != nil {
-		writeServiceError(w, err)
+		writeRPCError(w, err)
 		return
 	}
 
+	transactions := listed.GetTransactions()
 	response := make([]TransactionResponse, 0, len(transactions))
 	for _, tx := range transactions {
 		response = append(response, NewTransactionResponse(tx))
@@ -73,10 +76,9 @@ func (h *Handler) HandleCreateBudget(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	budget := req.ToDomain()
-
-	if err := h.service.SetBudget(r.Context(), budget); err != nil {
-		writeServiceError(w, err)
+	budget, err := h.client.SetBudget(r.Context(), req.toProto())
+	if err != nil {
+		writeRPCError(w, err)
 		return
 	}
 
@@ -84,12 +86,13 @@ func (h *Handler) HandleCreateBudget(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) HandleListBudgets(w http.ResponseWriter, r *http.Request) {
-	budgets, err := h.service.ListBudgets(r.Context())
+	listed, err := h.client.ListBudgets(r.Context(), &emptypb.Empty{})
 	if err != nil {
-		writeServiceError(w, err)
+		writeRPCError(w, err)
 		return
 	}
 
+	budgets := listed.GetBudgets()
 	response := make([]BudgetResponse, 0, len(budgets))
 	for _, b := range budgets {
 		response = append(response, NewBudgetResponse(b))
@@ -111,34 +114,35 @@ func (h *Handler) HandleReportSummary(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "from and to must be valid dates with from <= to")
 		return
 	}
-	report, err := h.service.GetReportSummary(r.Context(), from, to)
+	report, err := h.client.GetReportSummary(r.Context(), &ledgerv1.ReportSummaryRequest{From: from, To: to})
 	if err != nil {
-		var validationErr *ledger.ValidationError
-		if errors.As(err, &validationErr) {
+		if status.Code(err) == codes.InvalidArgument {
 			writeError(w, http.StatusBadRequest, "from and to must be valid dates with from <= to")
 			return
 		}
-		writeServiceError(w, err)
+		writeRPCError(w, err)
 		return
 	}
 
-	summary := make(map[string]float64, len(report))
-	for _, item := range report {
-		summary[item.Category] = item.Amount
+	summary := report.GetTotals()
+	if summary == nil {
+		summary = map[string]float64{}
 	}
 	writeJSON(w, http.StatusOK, summary)
 }
 
-func writeServiceError(w http.ResponseWriter, err error) {
-	var validationErr *ledger.ValidationError
-	switch {
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+func writeRPCError(w http.ResponseWriter, err error) {
+	rpcStatus := status.Convert(err)
+	switch rpcStatus.Code() {
+	case codes.DeadlineExceeded:
 		writeError(w, http.StatusGatewayTimeout, timeoutMessage)
-	case errors.As(err, &validationErr):
-		writeError(w, http.StatusBadRequest, err.Error())
-	case errors.Is(err, ledger.ErrBudgetExceeded):
+	case codes.InvalidArgument:
+		writeError(w, http.StatusBadRequest, rpcStatus.Message())
+	case codes.FailedPrecondition, codes.Aborted:
 		writeError(w, http.StatusConflict, "budget exceeded")
+	case codes.Internal:
+		writeError(w, http.StatusInternalServerError, rpcStatus.Message())
 	default:
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, "internal server error")
 	}
 }

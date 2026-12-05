@@ -9,24 +9,33 @@ import (
 	"testing/synctest"
 	"time"
 
-	"ledger"
+	ledgerv1 "gateway/ledger/v1"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 const bulkPath = "/api/transactions/bulk"
 
 func TestImportTransactionsHandlerMixed(t *testing.T) {
-	want := ledger.ImportSummary{Accepted: 1, Rejected: 1, Errors: []ledger.ImportError{
+	want := ImportSummary{Accepted: 1, Rejected: 1, Errors: []ImportError{
 		{Index: 1, Error: "transaction amount must be positive"},
 	}}
-	svc := &serviceStub{importTransactions: func(ctx context.Context, txs []ledger.Transaction, workers int) (ledger.ImportSummary, error) {
-		wantTxs := []ledger.Transaction{
-			{Amount: 18, Category: "food", Description: "lunch", Date: "2025-09-10"},
-			{Amount: -1, Category: "books"},
+	svc := &clientStub{importTransactions: func(ctx context.Context, req *ledgerv1.ImportTransactionsRequest) (*ledgerv1.ImportTransactionsResponse, error) {
+		wantReq := &ledgerv1.ImportTransactionsRequest{
+			Transactions: []*ledgerv1.CreateTransactionRequest{
+				{Amount: 18, Category: "food", Description: "lunch", Date: "2025-09-10"},
+				{Amount: -1, Category: "books"},
+			},
+			Workers: 3,
 		}
-		if ctx != t.Context() || workers != 3 || !reflect.DeepEqual(txs, wantTxs) {
-			t.Fatalf("import args = %+v, workers = %d, context forwarded = %v", txs, workers, ctx == t.Context())
+		if ctx != t.Context() || !proto.Equal(req, wantReq) {
+			t.Fatalf("import args = %+v, context forwarded = %v", req, ctx == t.Context())
 		}
-		return want, nil
+		return &ledgerv1.ImportTransactionsResponse{Accepted: 1, Rejected: 1, Errors: []*ledgerv1.ImportTransactionError{
+			{Index: 1, Error: "transaction amount must be positive"},
+		}}, nil
 	}}
 	response := performJSONRequest(t, NewHandler(svc).Routes(), http.MethodPost, bulkPath+"?workers=3", `[
 		{"amount":18,"category":"food","description":"lunch","date":"2025-09-10"},
@@ -37,12 +46,12 @@ func TestImportTransactionsHandlerMixed(t *testing.T) {
 }
 
 func TestImportTransactionsHandlerEmptyAndDefaultWorkers(t *testing.T) {
-	want := ledger.ImportSummary{Errors: []ledger.ImportError{}}
-	svc := &serviceStub{importTransactions: func(_ context.Context, txs []ledger.Transaction, workers int) (ledger.ImportSummary, error) {
-		if len(txs) != 0 || workers != 4 {
-			t.Fatalf("transactions = %+v, workers = %d; want empty batch, 4 workers", txs, workers)
+	want := ImportSummary{Errors: []ImportError{}}
+	svc := &clientStub{importTransactions: func(_ context.Context, req *ledgerv1.ImportTransactionsRequest) (*ledgerv1.ImportTransactionsResponse, error) {
+		if len(req.GetTransactions()) != 0 || req.GetWorkers() != 4 {
+			t.Fatalf("import args = %+v; want empty batch, 4 workers", req)
 		}
-		return want, nil
+		return &ledgerv1.ImportTransactionsResponse{}, nil
 	}}
 	response := performJSONRequest(t, NewHandler(svc).Routes(), http.MethodPost, bulkPath, `[]`)
 	requireImportSummary(t, response.Code, response.Body.Bytes(), want)
@@ -52,7 +61,7 @@ func TestImportTransactionsHandlerEmptyAndDefaultWorkers(t *testing.T) {
 }
 
 func TestImportTransactionsHandlerInvalidInput(t *testing.T) {
-	router := NewHandler(&serviceStub{}).Routes()
+	router := NewHandler(&clientStub{}).Routes()
 	for _, body := range []string{``, `{}`, `null`, `[null]`, `[1]`, `[{"amount":"18"}]`, `[`, `[] {}`} {
 		t.Run("body="+body, func(t *testing.T) {
 			response := performJSONRequest(t, router, http.MethodPost, bulkPath, body)
@@ -68,18 +77,18 @@ func TestImportTransactionsHandlerInvalidInput(t *testing.T) {
 }
 
 func TestImportTransactionsHandlerCancellation(t *testing.T) {
-	svc := &serviceStub{importTransactions: func(context.Context, []ledger.Transaction, int) (ledger.ImportSummary, error) {
-		return ledger.ImportSummary{Accepted: 1}, context.Canceled
+	svc := &clientStub{importTransactions: func(context.Context, *ledgerv1.ImportTransactionsRequest) (*ledgerv1.ImportTransactionsResponse, error) {
+		return nil, status.Error(codes.Canceled, "canceled by Ledger")
 	}}
 	response := performJSONRequest(t, NewHandler(svc).Routes(), http.MethodPost, bulkPath, `[{"amount":1,"category":"food"}]`)
-	requireErrorResponse(t, response, http.StatusGatewayTimeout, timeoutMessage)
+	requireErrorResponse(t, response, http.StatusInternalServerError, "internal server error")
 }
 
 func TestImportTransactionsHandlerDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		svc := &serviceStub{importTransactions: func(ctx context.Context, _ []ledger.Transaction, _ int) (ledger.ImportSummary, error) {
+		svc := &clientStub{importTransactions: func(ctx context.Context, _ *ledgerv1.ImportTransactionsRequest) (*ledgerv1.ImportTransactionsResponse, error) {
 			<-ctx.Done()
-			return ledger.ImportSummary{Accepted: 1}, ctx.Err()
+			return nil, status.FromContextError(ctx.Err()).Err()
 		}}
 		router := TimeoutMiddleware(time.Second, NewHandler(svc).Routes())
 		response := performJSONRequest(t, router, http.MethodPost, bulkPath, `[{"amount":1,"category":"food"}]`)
@@ -87,9 +96,9 @@ func TestImportTransactionsHandlerDeadline(t *testing.T) {
 	})
 }
 
-func requireImportSummary(t *testing.T, status int, body []byte, want ledger.ImportSummary) {
+func requireImportSummary(t *testing.T, status int, body []byte, want ImportSummary) {
 	t.Helper()
-	var got ledger.ImportSummary
+	var got ImportSummary
 	if err := json.Unmarshal(body, &got); err != nil || status != http.StatusOK || !reflect.DeepEqual(got, want) {
 		t.Fatalf("import response = %s, status = %d, decode error = %v; want %+v and 200", body, status, err, want)
 	}

@@ -1,6 +1,6 @@
 package api
 
-import "ledger"
+import ledgerv1 "gateway/ledger/v1"
 
 type CreateTransactionRequest struct {
 	Amount      float64 `json:"amount"`
@@ -10,7 +10,7 @@ type CreateTransactionRequest struct {
 }
 
 type TransactionResponse struct {
-	ID          int     `json:"id"`
+	ID          int64   `json:"id"`
 	Amount      float64 `json:"amount"`
 	Category    string  `json:"category"`
 	Description string  `json:"description"`
@@ -27,8 +27,19 @@ type BudgetResponse struct {
 	Limit    float64 `json:"limit"`
 }
 
-func (r CreateTransactionRequest) ToDomain() ledger.Transaction {
-	return ledger.Transaction{
+type ImportSummary struct {
+	Accepted int64         `json:"accepted"`
+	Rejected int64         `json:"rejected"`
+	Errors   []ImportError `json:"errors"`
+}
+
+type ImportError struct {
+	Index int64  `json:"index"`
+	Error string `json:"error"`
+}
+
+func (r CreateTransactionRequest) toProto() *ledgerv1.CreateTransactionRequest {
+	return &ledgerv1.CreateTransactionRequest{
 		Amount:      r.Amount,
 		Category:    r.Category,
 		Description: r.Description,
@@ -36,26 +47,26 @@ func (r CreateTransactionRequest) ToDomain() ledger.Transaction {
 	}
 }
 
-func NewTransactionResponse(tx ledger.Transaction) TransactionResponse {
+func NewTransactionResponse(tx *ledgerv1.Transaction) TransactionResponse {
 	return TransactionResponse{
-		ID:          tx.ID,
-		Amount:      tx.Amount,
-		Category:    tx.Category,
-		Description: tx.Description,
-		Date:        tx.Date,
+		ID:          tx.GetId(),
+		Amount:      tx.GetAmount(),
+		Category:    tx.GetCategory(),
+		Description: tx.GetDescription(),
+		Date:        tx.GetDate(),
 	}
 }
 
-func (r CreateBudgetRequest) ToDomain() ledger.Budget {
-	return ledger.Budget{
+func (r CreateBudgetRequest) toProto() *ledgerv1.CreateBudgetRequest {
+	return &ledgerv1.CreateBudgetRequest{
 		Category: r.Category,
 		Limit:    r.Limit,
 	}
 }
 
-func NewBudgetResponse(b ledger.Budget) BudgetResponse {
+func NewBudgetResponse(b *ledgerv1.Budget) BudgetResponse {
 	return BudgetResponse{
-		Category: b.Category,
-		Limit:    b.Limit,
+		Category: b.GetCategory(),
+		Limit:    b.GetLimit(),
 	}
 }

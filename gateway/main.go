@@ -5,14 +5,20 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
 	"gateway/internal/api"
-	"ledger"
+	ledgerv1 "gateway/ledger/v1"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
 
 func main() {
@@ -28,20 +34,46 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	port := os.Getenv("GATEWAY_PORT")
+	if port == "" {
+		port = "8080"
+	}
+	if number, err := strconv.Atoi(port); err != nil || number < 1 || number > 65535 {
+		return fmt.Errorf("GATEWAY_PORT must be an integer from 1 to 65535")
+	}
+	ledgerAddr := os.Getenv("LEDGER_ADDR")
+	if ledgerAddr == "" {
+		ledgerAddr = "localhost:50051"
+	}
+	conn, err := grpc.NewClient(ledgerAddr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		// Accept list and import responses up to the default gRPC send limit.
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(math.MaxInt32)),
+	)
+	if err != nil {
+		return fmt.Errorf("initialize Ledger client: %w", err)
+	}
+	defer conn.Close()
+
 	startupCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	svc, closeFn, err := ledger.New(startupCtx)
+	readiness, err := healthpb.NewHealthClient(conn).Check(startupCtx, &healthpb.HealthCheckRequest{
+		Service: ledgerv1.LedgerService_ServiceDesc.ServiceName,
+	}, grpc.WaitForReady(true))
 	cancel()
 	if err != nil {
-		return fmt.Errorf("initialize Ledger: %w", err)
+		return fmt.Errorf("check Ledger at %s: %w", ledgerAddr, err)
 	}
-	defer closeFn()
+	if readiness.GetStatus() != healthpb.HealthCheckResponse_SERVING {
+		return fmt.Errorf("Ledger at %s is not serving: %s", ledgerAddr, readiness.GetStatus())
+	}
+	log.Printf("Gateway connected to Ledger at %s", ledgerAddr)
 
 	server := &http.Server{
-		Addr:    ":8080",
-		Handler: api.LoggingMiddleware(api.TimeoutMiddleware(timeout, api.NewHandler(svc).Routes())),
+		Addr:    ":" + port,
+		Handler: api.LoggingMiddleware(api.TimeoutMiddleware(timeout, api.NewHandler(ledgerv1.NewLedgerServiceClient(conn)).Routes())),
 	}
 	serverErr := make(chan error, 1)
-	log.Println("Gateway service started on :8080")
+	log.Printf("Gateway service started on :%s", port)
 	go func() { serverErr <- server.ListenAndServe() }()
 	select {
 	case err := <-serverErr:

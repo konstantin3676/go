@@ -2,22 +2,25 @@ package main
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"gateway/internal/api"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestRunStopsOnInitializationError(t *testing.T) {
 	t.Setenv("REQUEST_TIMEOUT", "")
-	t.Setenv("DATABASE_URL", "postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable")
+	t.Setenv("LEDGER_ADDR", "localhost:50051")
+	t.Setenv("GATEWAY_PORT", "")
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	err := run(ctx)
-	if !errors.Is(err, context.Canceled) || !strings.HasPrefix(err.Error(), "initialize Ledger:") {
-		t.Fatalf("run() error = %v, want Ledger initialization error", err)
+	if status.Code(err) != codes.Canceled || !strings.HasPrefix(err.Error(), "check Ledger at localhost:50051:") {
+		t.Fatalf("run() error = %v, want Ledger readiness error", err)
 	}
 }
 

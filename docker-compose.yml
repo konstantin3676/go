@@ -19,26 +19,42 @@ services:
 
   redis:
     image: redis:7-alpine
+    profiles: [cache]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
       retries: 10
 
-  gateway:
+  ledger:
     build:
-      context: ./gateway
-      dockerfile: Dockerfile
-    ports:
-      - "8080:8080"
+      context: ./ledger
     environment:
-      DATABASE_URL: postgres://postgres:postgres@db:5432/cashapp?sslmode=disable
-      REDIS_ADDR: redis:6379
+      DATABASE_URL: "${LEDGER_DATABASE_URL:-postgres://postgres:postgres@db:5432/cashapp?sslmode=disable}"
+      LEDGER_PORT: "${LEDGER_PORT:-50051}"
+      REDIS_ADDR: "${REDIS_ADDR:-127.0.0.1:6379}"
+      REDIS_DB: "${REDIS_DB:-0}"
+      REDIS_PASSWORD: "${REDIS_PASSWORD:-}"
     depends_on:
       db:
         condition: service_healthy
+
+  gateway:
+    build:
+      context: ./gateway
+    ports:
+      - "${GATEWAY_HOST_PORT:-8080}:${GATEWAY_PORT:-8080}"
+    environment:
+      GATEWAY_PORT: "${GATEWAY_PORT:-8080}"
+      LEDGER_ADDR: "${LEDGER_ADDR:-ledger:${LEDGER_PORT:-50051}}"
+      REQUEST_TIMEOUT: "${REQUEST_TIMEOUT:-2s}"
+    depends_on:
+      db:
+        condition: service_healthy
+      ledger:
+        condition: service_started
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:8080/ping"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:$$GATEWAY_PORT/ping"]
       interval: 5s
       timeout: 3s
       retries: 5

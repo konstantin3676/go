@@ -5,12 +5,28 @@ import (
 	"context"
 	"log"
 	"net/http"
+	"strings"
 	"time"
+
+	"google.golang.org/grpc/metadata"
 )
 
 const DefaultRequestTimeout = 2 * time.Second
 
 const timeoutMessage = "request timed out or canceled"
+
+func (h *Handler) requireBearer(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		values := r.Header.Values("Authorization")
+		if _, ok := h.verifier.verifyBearer(values); !ok {
+			writeBearerError(w)
+			return
+		}
+		_, token, _ := strings.Cut(values[0], " ")
+		ctx := metadata.NewOutgoingContext(r.Context(), metadata.Pairs("authorization", "Bearer "+token))
+		next(w, r.WithContext(ctx))
+	}
+}
 
 func TimeoutMiddleware(timeout time.Duration, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -31,30 +31,27 @@ type importResult struct {
 }
 
 // ImportTransactions returns a partial summary and the context error if interrupted.
-func (s *service) ImportTransactions(ctx context.Context, transactions []domain.Transaction, workers int) (ImportSummary, error) {
+func (s *service) ImportTransactions(ctx context.Context, owner string, transactions []domain.Transaction, workers int) (ImportSummary, error) {
 	summary := ImportSummary{Errors: []ImportError{}}
-	if workers <= 0 {
-		return summary, &ValidationError{Err: errors.New("workers must be positive")}
+	if workers < 1 || workers > 32 {
+		return summary, &ValidationError{Err: errors.New("workers must be a single integer from 1 to 32")}
 	}
 	if err := ctx.Err(); err != nil || len(transactions) == 0 {
 		return summary, err
 	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 
 	jobs := make(chan importJob)
 	results := make(chan importResult)
 	collected := make(chan struct{})
-	var countsMu sync.Mutex
 	go func() {
 		defer close(collected)
 		for result := range results {
-			countsMu.Lock()
 			if result.err == nil {
 				summary.Accepted++
 			} else {
 				summary.Rejected++
-			}
-			countsMu.Unlock()
-			if result.err != nil {
 				summary.Errors = append(summary.Errors, ImportError{Index: result.index, Error: result.err.Error()})
 			}
 		}
@@ -74,9 +71,11 @@ func (s *service) ImportTransactions(ctx context.Context, transactions []domain.
 					if !ok || ctx.Err() != nil {
 						return
 					}
-					_, err := s.AddTransaction(ctx, job.tx)
-					if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
-						return // an interrupted operation is not a business rejection
+					_, err := s.AddTransaction(ctx, owner, job.tx)
+					var invalid *ValidationError
+					if err != nil && !errors.As(err, &invalid) && !errors.Is(err, domain.ErrBudgetExceeded) {
+						cancel(err)
+						return
 					}
 					// The collector drains until closure, even on cancellation. Do not drop a completed result.
 					results <- importResult{index: job.index, err: err}
@@ -97,5 +96,5 @@ sendJobs:
 	pool.Wait()
 	close(results)
 	<-collected
-	return summary, ctx.Err()
+	return summary, context.Cause(ctx)
 }

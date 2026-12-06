@@ -8,55 +8,33 @@ import (
 	"ledger/internal/domain"
 )
 
-type ReportRepository struct {
-	db *sql.DB
-}
-
-var _ domain.ReportDataRepository = (*ReportRepository)(nil)
-
-func NewReportRepository(db *sql.DB) *ReportRepository {
-	return &ReportRepository{db: db}
-}
-
-func (r *ReportRepository) Categories(ctx context.Context, from, to string) ([]string, error) {
-	if r.db == nil {
-		return nil, fmt.Errorf("database is not initialized")
-	}
-	rows, err := r.db.QueryContext(ctx, `
-		SELECT DISTINCT category
-		FROM expenses
-		WHERE date BETWEEN $1 AND $2
-		ORDER BY category`, from, to)
+func (s *Store) Summary(ctx context.Context, owner, from, to string) (domain.Snapshot[domain.ReportSummary], error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+readRevision+`, spent.category_key, spent.amount
+		FROM (SELECT 1) AS snapshot
+		LEFT JOIN (
+			SELECT category_key, SUM(amount)::text AS amount
+			FROM expenses
+			WHERE owner_id = $1::text::uuid AND date BETWEEN $2::text::date AND $3::text::date
+			GROUP BY category_key
+		) AS spent ON true
+		ORDER BY spent.category_key`, owner, from, to)
 	if err != nil {
-		return nil, fmt.Errorf("query report categories: %w", err)
+		return domain.Snapshot[domain.ReportSummary]{}, fmt.Errorf("query report: %w", err)
 	}
 	defer rows.Close()
-
-	result := make([]string, 0)
+	result := domain.Snapshot[domain.ReportSummary]{Items: []domain.ReportSummary{}}
 	for rows.Next() {
-		var category string
-		if err := rows.Scan(&category); err != nil {
-			return nil, fmt.Errorf("scan report category: %w", err)
+		var category, amount sql.NullString
+		if err := rows.Scan(&result.Revision, &category, &amount); err != nil {
+			return domain.Snapshot[domain.ReportSummary]{}, fmt.Errorf("scan report row: %w", err)
 		}
-		result = append(result, category)
+		if category.Valid {
+			result.Items = append(result.Items, domain.ReportSummary{Category: category.String, AmountDecimal: amount.String})
+		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate report categories: %w", err)
+		return domain.Snapshot[domain.ReportSummary]{}, fmt.Errorf("iterate report: %w", err)
 	}
 	return result, nil
-}
-
-func (r *ReportRepository) SumByCategory(ctx context.Context, category, from, to string) (float64, error) {
-	if r.db == nil {
-		return 0, fmt.Errorf("database is not initialized")
-	}
-	var amount float64
-	err := r.db.QueryRowContext(ctx, `
-		SELECT COALESCE(SUM(amount), 0)
-		FROM expenses
-		WHERE category = $1 AND date BETWEEN $2 AND $3`, category, from, to).Scan(&amount)
-	if err != nil {
-		return 0, fmt.Errorf("sum report category %q: %w", category, err)
-	}
-	return amount, nil
 }

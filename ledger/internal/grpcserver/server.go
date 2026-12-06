@@ -3,27 +3,43 @@ package grpcserver
 import (
 	"context"
 	"errors"
+	"log"
 
 	"ledger/internal/domain"
 	"ledger/internal/service"
 	ledgerv1 "ledger/ledger/v1"
 
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 type Server struct {
 	ledgerv1.UnimplementedLedgerServiceServer
-	service service.Service
+	service  service.Service
+	verifier *TokenVerifier
 }
 
-func New(svc service.Service) *Server {
-	return &Server{service: svc}
+func New(svc service.Service, verifier *TokenVerifier) *Server {
+	return &Server{service: svc, verifier: verifier}
+}
+
+func (s *Server) owner(ctx context.Context) (string, error) {
+	if s.verifier != nil {
+		if owner, ok := s.verifier.verifyBearer(metadata.ValueFromIncomingContext(ctx, "authorization")); ok {
+			return owner, nil
+		}
+	}
+	return "", status.Error(codes.Unauthenticated, "invalid or missing access token")
 }
 
 func (s *Server) AddTransaction(ctx context.Context, req *ledgerv1.CreateTransactionRequest) (*ledgerv1.Transaction, error) {
-	tx, err := s.service.AddTransaction(ctx, transactionFromRequest(req))
+	owner, err := s.owner(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := s.service.AddTransaction(ctx, owner, transactionFromRequest(req))
 	if err != nil {
 		return nil, rpcError(err)
 	}
@@ -31,7 +47,11 @@ func (s *Server) AddTransaction(ctx context.Context, req *ledgerv1.CreateTransac
 }
 
 func (s *Server) ListTransactions(ctx context.Context, _ *emptypb.Empty) (*ledgerv1.ListTransactionsResponse, error) {
-	transactions, err := s.service.ListTransactions(ctx)
+	owner, err := s.owner(ctx)
+	if err != nil {
+		return nil, err
+	}
+	transactions, err := s.service.ListTransactions(ctx, owner)
 	if err != nil {
 		return nil, rpcError(err)
 	}
@@ -43,15 +63,23 @@ func (s *Server) ListTransactions(ctx context.Context, _ *emptypb.Empty) (*ledge
 }
 
 func (s *Server) SetBudget(ctx context.Context, req *ledgerv1.CreateBudgetRequest) (*ledgerv1.Budget, error) {
-	budget := domain.Budget{Category: req.GetCategory(), Limit: req.GetLimit()}
-	if err := s.service.SetBudget(ctx, budget); err != nil {
+	owner, err := s.owner(ctx)
+	if err != nil {
+		return nil, err
+	}
+	budget, err := s.service.SetBudget(ctx, owner, domain.Budget{Category: req.GetCategory(), Limit: domain.Money(req.GetLimitMinor())})
+	if err != nil {
 		return nil, rpcError(err)
 	}
 	return budgetMessage(budget), nil
 }
 
 func (s *Server) ListBudgets(ctx context.Context, _ *emptypb.Empty) (*ledgerv1.ListBudgetsResponse, error) {
-	budgets, err := s.service.ListBudgets(ctx)
+	owner, err := s.owner(ctx)
+	if err != nil {
+		return nil, err
+	}
+	budgets, err := s.service.ListBudgets(ctx, owner)
 	if err != nil {
 		return nil, rpcError(err)
 	}
@@ -63,27 +91,31 @@ func (s *Server) ListBudgets(ctx context.Context, _ *emptypb.Empty) (*ledgerv1.L
 }
 
 func (s *Server) GetReportSummary(ctx context.Context, req *ledgerv1.ReportSummaryRequest) (*ledgerv1.ReportSummaryResponse, error) {
-	report, err := s.service.GetReportSummary(ctx, req.GetFrom(), req.GetTo())
+	owner, err := s.owner(ctx)
+	if err != nil {
+		return nil, err
+	}
+	report, err := s.service.GetReportSummary(ctx, owner, req.GetFrom(), req.GetTo())
 	if err != nil {
 		return nil, rpcError(err)
 	}
-	totals := make(map[string]float64, len(report))
+	totals := make(map[string]string, len(report))
 	for _, item := range report {
-		totals[item.Category] = item.Amount
+		totals[item.Category] = item.AmountDecimal
 	}
-	return &ledgerv1.ReportSummaryResponse{Totals: totals}, nil
+	return &ledgerv1.ReportSummaryResponse{TotalsDecimal: totals}, nil
 }
 
 func (s *Server) ImportTransactions(ctx context.Context, req *ledgerv1.ImportTransactionsRequest) (*ledgerv1.ImportTransactionsResponse, error) {
-	workers := req.GetWorkers()
-	if workers < 1 || workers > 32 {
-		return nil, status.Error(codes.InvalidArgument, "workers must be a single integer from 1 to 32")
+	owner, err := s.owner(ctx)
+	if err != nil {
+		return nil, err
 	}
 	transactions := make([]domain.Transaction, len(req.GetTransactions()))
 	for i, tx := range req.GetTransactions() {
 		transactions[i] = transactionFromRequest(tx)
 	}
-	summary, err := s.service.ImportTransactions(ctx, transactions, int(workers))
+	summary, err := s.service.ImportTransactions(ctx, owner, transactions, int(req.GetWorkers()))
 	if err != nil {
 		return nil, rpcError(err)
 	}
@@ -100,7 +132,7 @@ func (s *Server) ImportTransactions(ctx context.Context, req *ledgerv1.ImportTra
 
 func transactionFromRequest(req *ledgerv1.CreateTransactionRequest) domain.Transaction {
 	return domain.Transaction{
-		Amount:      req.GetAmount(),
+		Amount:      domain.Money(req.GetAmountMinor()),
 		Category:    req.GetCategory(),
 		Description: req.GetDescription(),
 		Date:        req.GetDate(),
@@ -109,8 +141,8 @@ func transactionFromRequest(req *ledgerv1.CreateTransactionRequest) domain.Trans
 
 func transactionMessage(tx domain.Transaction) *ledgerv1.Transaction {
 	return &ledgerv1.Transaction{
-		Id:          int64(tx.ID),
-		Amount:      tx.Amount,
+		Id:          tx.ID,
+		AmountMinor: int64(tx.Amount),
 		Category:    tx.Category,
 		Description: tx.Description,
 		Date:        tx.Date,
@@ -118,7 +150,7 @@ func transactionMessage(tx domain.Transaction) *ledgerv1.Transaction {
 }
 
 func budgetMessage(budget domain.Budget) *ledgerv1.Budget {
-	return &ledgerv1.Budget{Category: budget.Category, Limit: budget.Limit}
+	return &ledgerv1.Budget{Category: budget.Category, LimitMinor: int64(budget.Limit)}
 }
 
 func rpcError(err error) error {
@@ -131,6 +163,7 @@ func rpcError(err error) error {
 	case errors.Is(err, domain.ErrBudgetExceeded):
 		return status.Error(codes.FailedPrecondition, "budget exceeded")
 	default:
-		return status.Error(codes.Internal, err.Error())
+		log.Printf("Ledger RPC: %v", err)
+		return status.Error(codes.Internal, "internal server error")
 	}
 }

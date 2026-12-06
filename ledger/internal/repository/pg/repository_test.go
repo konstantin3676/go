@@ -1,17 +1,17 @@
 package pg
 
 import (
-	"context"
 	"database/sql"
 	"errors"
 	"reflect"
 	"testing"
-	"time"
 
 	"ledger/internal/domain"
 
 	"github.com/DATA-DOG/go-sqlmock"
 )
+
+const owner = "11111111-1111-4111-8111-111111111111"
 
 func mockDB(t *testing.T) (*sql.DB, sqlmock.Sqlmock) {
 	t.Helper()
@@ -28,243 +28,106 @@ func mockDB(t *testing.T) (*sql.DB, sqlmock.Sqlmock) {
 	return db, mock
 }
 
-func TestBudgetUpsert(t *testing.T) {
+func expectOwnerLock(mock sqlmock.Sqlmock) {
+	mock.ExpectBegin()
+	mock.ExpectExec(`INSERT INTO ledger_accounts`).WithArgs(owner).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(`SELECT revision FROM ledger_accounts WHERE owner_id = .* FOR UPDATE`).WithArgs(owner).
+		WillReturnRows(sqlmock.NewRows([]string{"revision"}).AddRow(7))
+}
+
+func expectCommit(mock sqlmock.Sqlmock) {
+	mock.ExpectExec(`UPDATE ledger_accounts SET revision = revision \+ 1 WHERE owner_id =`).WithArgs(owner).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+}
+
+func TestSetBudget(t *testing.T) {
 	db, mock := mockDB(t)
-	mock.ExpectExec(`INSERT INTO budgets\(category, limit_amount\).*ON CONFLICT \(category\) DO UPDATE SET limit_amount = EXCLUDED.limit_amount`).
-		WithArgs("еда", 500.0).WillReturnResult(sqlmock.NewResult(0, 1))
-	if err := NewBudgetRepository(db).Upsert(t.Context(), domain.Budget{Category: "еда", Limit: 500}); err != nil {
+	expectOwnerLock(mock)
+	mock.ExpectExec(`INSERT INTO budgets .* ON CONFLICT \(owner_id, category_key\) DO UPDATE`).
+		WithArgs(owner, "еда", "0.30").WillReturnResult(sqlmock.NewResult(0, 1))
+	expectCommit(mock)
+	if err := New(db).SetBudget(t.Context(), owner, domain.Budget{Category: "еда", Limit: 30}); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func TestBudgetGetByCategory(t *testing.T) {
-	for _, found := range []bool{true, false} {
-		name := "found"
-		if !found {
-			name = "not found"
-		}
-		t.Run(name, func(t *testing.T) {
+func TestAddTransactionCommitAndRollback(t *testing.T) {
+	dbErr := errors.New("insert failed")
+	for _, tc := range []struct {
+		name    string
+		exceeds bool
+		wantErr error
+	}{
+		{name: "accepted"},
+		{name: "over budget", exceeds: true, wantErr: domain.ErrBudgetExceeded},
+		{name: "insert failure", wantErr: dbErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			db, mock := mockDB(t)
-			rows := sqlmock.NewRows([]string{"limit_amount"})
-			if found {
-				rows.AddRow(500.0)
-			}
-			mock.ExpectQuery(`SELECT limit_amount FROM budgets WHERE category = \$1`).WithArgs("еда").WillReturnRows(rows)
-			got, err := NewBudgetRepository(db).GetByCategory(t.Context(), "еда")
-			if !found {
-				if !errors.Is(err, domain.ErrBudgetNotFound) {
-					t.Fatalf("error = %v, want ErrBudgetNotFound", err)
+			expectOwnerLock(mock)
+			tx := domain.Transaction{Amount: 20, Category: " Еда ", CategoryKey: "еда", Date: "2025-09-10"}
+			mock.ExpectQuery(`WHERE b.owner_id = .* AND b.category_key = .*SUM\(e.amount\).* e.owner_id = b.owner_id`).
+				WithArgs(owner, tx.CategoryKey, "0.20").WillReturnRows(sqlmock.NewRows([]string{"exceeds"}).AddRow(tc.exceeds))
+			if !tc.exceeds {
+				insert := mock.ExpectQuery(`INSERT INTO expenses .* RETURNING id`).
+					WithArgs(owner, "0.20", tx.Category, tx.CategoryKey, "", tx.Date)
+				if tc.wantErr == nil {
+					insert.WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(42))
+				} else {
+					insert.WillReturnError(tc.wantErr)
 				}
-				return
 			}
-			if err != nil || got != (domain.Budget{Category: "еда", Limit: 500}) {
-				t.Fatalf("GetByCategory() = %+v, %v", got, err)
-			}
-		})
-	}
-}
-
-func TestBudgetList(t *testing.T) {
-	db, mock := mockDB(t)
-	mock.ExpectQuery(`SELECT category, limit_amount FROM budgets ORDER BY category`).
-		WillReturnRows(sqlmock.NewRows([]string{"category", "limit_amount"}).AddRow("еда", 500).AddRow("транспорт", 200))
-	want := []domain.Budget{{Category: "еда", Limit: 500}, {Category: "транспорт", Limit: 200}}
-	got, err := NewBudgetRepository(db).List(t.Context())
-	if err != nil || !reflect.DeepEqual(got, want) {
-		t.Fatalf("List() = %+v, %v; want %+v", got, err, want)
-	}
-}
-
-func TestTransactionAdd(t *testing.T) {
-	db, mock := mockDB(t)
-	tx := domain.Transaction{Amount: 100, Category: "еда", Description: "ланч", Date: "2025-09-10"}
-	mock.ExpectQuery(`INSERT INTO expenses\(amount, category, description, date\).*RETURNING id`).
-		WithArgs(tx.Amount, tx.Category, tx.Description, tx.Date).
-		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(42))
-	got, err := NewTransactionRepository(db).Add(t.Context(), tx)
-	tx.ID = 42
-	if err != nil || got != tx {
-		t.Fatalf("Add() = %+v, %v; want %+v", got, err, tx)
-	}
-}
-
-func TestTransactionList(t *testing.T) {
-	db, mock := mockDB(t)
-	mock.ExpectQuery(`SELECT id, amount, category, COALESCE\(description, ''\), date::text FROM expenses ORDER BY date DESC, id DESC`).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "amount", "category", "description", "date"}).
-			AddRow(2, 150, "еда", "", "2025-09-10").AddRow(1, 100, "еда", "ланч", "2025-09-10"))
-	want := []domain.Transaction{
-		{ID: 2, Amount: 150, Category: "еда", Date: "2025-09-10"},
-		{ID: 1, Amount: 100, Category: "еда", Description: "ланч", Date: "2025-09-10"},
-	}
-	got, err := NewTransactionRepository(db).List(t.Context())
-	if err != nil || !reflect.DeepEqual(got, want) {
-		t.Fatalf("List() = %+v, %v; want %+v", got, err, want)
-	}
-}
-
-func TestTransactionSumByCategory(t *testing.T) {
-	cases := []struct {
-		name string
-		sum  float64
-	}{
-		{name: "empty category", sum: 0},
-		{name: "existing expenses", sum: 250.5},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			db, mock := mockDB(t)
-			mock.ExpectQuery(`SELECT COALESCE\(SUM\(amount\), 0\) FROM expenses WHERE category = \$1`).
-				WithArgs("еда").WillReturnRows(sqlmock.NewRows([]string{"sum"}).AddRow(tc.sum))
-			got, err := NewTransactionRepository(db).SumByCategory(t.Context(), "еда")
-			if err != nil || got != tc.sum {
-				t.Fatalf("SumByCategory() = %v, %v; want %v", got, err, tc.sum)
-			}
-		})
-	}
-}
-
-func TestReportCategories(t *testing.T) {
-	db, mock := mockDB(t)
-	mock.ExpectQuery(`SELECT DISTINCT category FROM expenses WHERE date BETWEEN \$1 AND \$2 ORDER BY category`).
-		WithArgs("2025-09-01", "2025-09-30").
-		WillReturnRows(sqlmock.NewRows([]string{"category"}).AddRow("еда"))
-	got, err := NewReportRepository(db).Categories(t.Context(), "2025-09-01", "2025-09-30")
-	want := []string{"еда"}
-	if err != nil || !reflect.DeepEqual(got, want) {
-		t.Fatalf("Categories() = %+v, %v; want %+v", got, err, want)
-	}
-}
-
-func TestReportSumByCategory(t *testing.T) {
-	db, mock := mockDB(t)
-	mock.ExpectQuery(`SELECT COALESCE\(SUM\(amount\), 0\) FROM expenses WHERE category = \$1 AND date BETWEEN \$2 AND \$3`).
-		WithArgs("еда", "2025-09-01", "2025-09-30").
-		WillReturnRows(sqlmock.NewRows([]string{"amount"}).AddRow(250.5))
-	got, err := NewReportRepository(db).SumByCategory(t.Context(), "еда", "2025-09-01", "2025-09-30")
-	if err != nil || got != 250.5 {
-		t.Fatalf("SumByCategory() = %v, %v", got, err)
-	}
-}
-
-func TestReportQueriesStopOnDeadline(t *testing.T) {
-	for _, categories := range []bool{true, false} {
-		t.Run(map[bool]string{true: "categories", false: "sum"}[categories], func(t *testing.T) {
-			db, mock := mockDB(t)
-			mock.ExpectQuery("SELECT").WillDelayFor(time.Second).
-				WillReturnRows(sqlmock.NewRows([]string{"value"}).AddRow(0))
-			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
-			defer cancel()
-			start := time.Now()
-			var err error
-			if categories {
-				_, err = NewReportRepository(db).Categories(ctx, "2025-09-01", "2025-09-30")
+			if tc.wantErr == nil {
+				expectCommit(mock)
+				tx.ID = 42
 			} else {
-				_, err = NewReportRepository(db).SumByCategory(ctx, "еда", "2025-09-01", "2025-09-30")
+				mock.ExpectRollback()
 			}
-			if err == nil || ctx.Err() != context.DeadlineExceeded || time.Since(start) >= time.Second {
-				t.Fatalf("query did not stop on deadline: %v", err)
-			}
-		})
-	}
-}
-
-func TestReportCategoryRowErrors(t *testing.T) {
-	for _, scanError := range []bool{true, false} {
-		t.Run(map[bool]string{true: "scan", false: "iteration"}[scanError], func(t *testing.T) {
-			db, mock := mockDB(t)
-			rows := sqlmock.NewRows([]string{"category"})
-			if scanError {
-				rows.AddRow(nil)
-			} else {
-				rows.AddRow("еда").RowError(0, errors.New("read failed"))
-			}
-			mock.ExpectQuery("SELECT").WillReturnRows(rows).RowsWillBeClosed()
-			if _, err := NewReportRepository(db).Categories(t.Context(), "2025-09-01", "2025-09-30"); err == nil {
-				t.Fatal("expected row error")
+			got, err := New(db).AddTransaction(t.Context(), owner, tx)
+			if !errors.Is(err, tc.wantErr) || (err == nil && got != tx) || (err != nil && got != (domain.Transaction{})) {
+				t.Fatalf("AddTransaction() = %+v, %v; want %+v on success and error %v", got, err, tx, tc.wantErr)
 			}
 		})
 	}
 }
 
-func TestRepositoryErrors(t *testing.T) {
-	want := errors.New("storage unavailable")
-	cases := []struct {
-		name string
-		call func(*sql.DB) error
-		exec bool
-	}{
-		{"upsert budget", func(db *sql.DB) error { return NewBudgetRepository(db).Upsert(t.Context(), domain.Budget{}) }, true},
-		{"find budget", func(db *sql.DB) error {
-			_, err := NewBudgetRepository(db).GetByCategory(t.Context(), "еда")
-			return err
-		}, false},
-		{"list budgets", func(db *sql.DB) error { _, err := NewBudgetRepository(db).List(t.Context()); return err }, false},
-		{"add transaction", func(db *sql.DB) error {
-			_, err := NewTransactionRepository(db).Add(t.Context(), domain.Transaction{})
-			return err
-		}, false},
-		{"list transactions", func(db *sql.DB) error { _, err := NewTransactionRepository(db).List(t.Context()); return err }, false},
-		{"sum expenses", func(db *sql.DB) error {
-			_, err := NewTransactionRepository(db).SumByCategory(t.Context(), "еда")
-			return err
-		}, false},
-		{"report", func(db *sql.DB) error {
-			_, err := NewReportRepository(db).Categories(t.Context(), "2025-09-01", "2025-09-30")
-			return err
-		}, false},
-		{"report sum", func(db *sql.DB) error {
-			_, err := NewReportRepository(db).SumByCategory(t.Context(), "еда", "2025-09-01", "2025-09-30")
-			return err
-		}, false},
+func TestReadOwnerSnapshots(t *testing.T) {
+	db, mock := mockDB(t)
+	ctx := t.Context()
+	store := New(db)
+	mock.ExpectQuery(`SELECT COALESCE.*ledger_accounts WHERE owner_id =`).WithArgs(owner).
+		WillReturnRows(sqlmock.NewRows([]string{"revision"}).AddRow(0))
+	if got, err := store.Revision(ctx, owner); err != nil || got != 0 {
+		t.Fatalf("Revision() = %d, %v; want 0", got, err)
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			db, mock := mockDB(t)
-			if tc.exec {
-				mock.ExpectExec(".*").WillReturnError(want)
-			} else {
-				mock.ExpectQuery(".*").WillReturnError(want)
-			}
-			if err := tc.call(db); !errors.Is(err, want) {
-				t.Fatalf("error = %v, want wrapped storage error", err)
-			}
-		})
+	mock.ExpectQuery(`SELECT COALESCE.*ledger_accounts WHERE owner_id = .* LEFT JOIN budgets b ON b.owner_id =`).WithArgs(owner).
+		WillReturnRows(sqlmock.NewRows([]string{"revision", "category", "limit_minor"}).AddRow(7, nil, nil))
+	if got, err := store.ListBudgets(ctx, owner); err != nil || got.Revision != 7 || !reflect.DeepEqual(got.Items, []domain.Budget{}) {
+		t.Fatalf("ListBudgets() = %+v, %v; want empty revision 7", got, err)
+	}
+	mock.ExpectQuery(`SELECT COALESCE.*ledger_accounts WHERE owner_id = .* SUM\(amount\)::text .* WHERE owner_id = .* date BETWEEN`).
+		WithArgs(owner, "2025-09-10", "2025-09-11").
+		WillReturnRows(sqlmock.NewRows([]string{"revision", "category", "amount"}).AddRow(7, "еда", "1999999999999.98"))
+	want := domain.Snapshot[domain.ReportSummary]{Revision: 7, Items: []domain.ReportSummary{{Category: "еда", AmountDecimal: "1999999999999.98"}}}
+	if got, err := store.Summary(ctx, owner, "2025-09-10", "2025-09-11"); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("Summary() = %+v, %v; want %+v", got, err, want)
+	}
+	mock.ExpectQuery(`FROM expenses WHERE owner_id = .* ORDER BY date DESC, id DESC`).WithArgs(owner).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "amount_minor", "category", "category_key", "description", "date"}).
+			AddRow(42, 20, " Еда ", "еда", "", "2025-09-10"))
+	wantTx := []domain.Transaction{{ID: 42, Amount: 20, Category: " Еда ", CategoryKey: "еда", Date: "2025-09-10"}}
+	if got, err := store.ListTransactions(ctx, owner); err != nil || !reflect.DeepEqual(got, wantTx) {
+		t.Fatalf("ListTransactions() = %+v, %v; want %+v", got, err, wantTx)
 	}
 }
 
-func TestBudgetListRowErrors(t *testing.T) {
-	for _, scanError := range []bool{true, false} {
-		t.Run(map[bool]string{true: "scan", false: "iteration"}[scanError], func(t *testing.T) {
-			db, mock := mockDB(t)
-			rows := sqlmock.NewRows([]string{"category", "limit_amount"})
-			if scanError {
-				rows.AddRow("еда", "not a number")
-			} else {
-				rows.AddRow("еда", 500).RowError(0, errors.New("read failed"))
-			}
-			mock.ExpectQuery("SELECT").WillReturnRows(rows).RowsWillBeClosed()
-			if _, err := NewBudgetRepository(db).List(t.Context()); err == nil {
-				t.Fatal("expected row error")
-			}
-		})
-	}
-}
-
-func TestRepositoriesRespectCanceledContext(t *testing.T) {
-	db, _ := mockDB(t)
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if err := NewBudgetRepository(db).Upsert(ctx, domain.Budget{}); !errors.Is(err, context.Canceled) {
-		t.Fatalf("Upsert() error = %v, want context.Canceled", err)
-	}
-	if _, err := NewTransactionRepository(db).List(ctx); !errors.Is(err, context.Canceled) {
-		t.Fatalf("List() error = %v, want context.Canceled", err)
-	}
-	if _, err := NewReportRepository(db).Categories(ctx, "2025-09-01", "2025-09-30"); !errors.Is(err, context.Canceled) {
-		t.Fatalf("Categories() error = %v, want context.Canceled", err)
-	}
-	if _, err := NewReportRepository(db).SumByCategory(ctx, "еда", "2025-09-01", "2025-09-30"); !errors.Is(err, context.Canceled) {
-		t.Fatalf("SumByCategory() error = %v, want context.Canceled", err)
+func TestSnapshotPropagatesRowErrors(t *testing.T) {
+	db, mock := mockDB(t)
+	want := errors.New("connection lost")
+	mock.ExpectQuery(`LEFT JOIN budgets`).WithArgs(owner).
+		WillReturnRows(sqlmock.NewRows([]string{"revision", "category", "limit_minor"}).AddRow(7, "еда", 20).RowError(0, want))
+	if _, err := New(db).ListBudgets(t.Context(), owner); !errors.Is(err, want) {
+		t.Fatalf("ListBudgets() error = %v; want %v", err, want)
 	}
 }

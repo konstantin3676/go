@@ -21,7 +21,7 @@ func configFromEnv() config {
 	}
 	return config{
 		databaseDSN:   databaseDSN(),
-		redisAddr:     envOrDefault("REDIS_ADDR", "localhost:6379"),
+		redisAddr:     os.Getenv("REDIS_ADDR"),
 		redisPassword: os.Getenv("REDIS_PASSWORD"),
 		redisDB:       redisDB,
 	}

@@ -20,7 +20,6 @@ func TestConfigDefaults(t *testing.T) {
 	got := configFromEnv()
 	want := config{
 		databaseDSN: "postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable",
-		redisAddr:   "localhost:6379",
 	}
 	if got != want {
 		t.Fatalf("config = %+v, want %+v", got, want)

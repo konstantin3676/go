@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	authv1 "gateway/auth/v1"
 	"gateway/internal/api"
 	ledgerv1 "gateway/ledger/v1"
 
@@ -41,6 +42,10 @@ func run(ctx context.Context) error {
 	if number, err := strconv.Atoi(port); err != nil || number < 1 || number > 65535 {
 		return fmt.Errorf("GATEWAY_PORT must be an integer from 1 to 65535")
 	}
+	verifier, err := api.NewTokenVerifier(os.Getenv("JWT_PUBLIC_KEY_B64"))
+	if err != nil {
+		return fmt.Errorf("initialize Gateway JWT verification: %w", err)
+	}
 	ledgerAddr := os.Getenv("LEDGER_ADDR")
 	if ledgerAddr == "" {
 		ledgerAddr = "localhost:50051"
@@ -54,23 +59,27 @@ func run(ctx context.Context) error {
 		return fmt.Errorf("initialize Ledger client: %w", err)
 	}
 	defer conn.Close()
-
-	startupCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	readiness, err := healthpb.NewHealthClient(conn).Check(startupCtx, &healthpb.HealthCheckRequest{
-		Service: ledgerv1.LedgerService_ServiceDesc.ServiceName,
-	}, grpc.WaitForReady(true))
-	cancel()
+	authAddr := os.Getenv("AUTH_ADDR")
+	if authAddr == "" {
+		authAddr = "localhost:50052"
+	}
+	authConn, err := grpc.NewClient(authAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
-		return fmt.Errorf("check Ledger at %s: %w", ledgerAddr, err)
+		return fmt.Errorf("initialize Auth client: %w", err)
 	}
-	if readiness.GetStatus() != healthpb.HealthCheckResponse_SERVING {
-		return fmt.Errorf("Ledger at %s is not serving: %s", ledgerAddr, readiness.GetStatus())
-	}
-	log.Printf("Gateway connected to Ledger at %s", ledgerAddr)
+	defer authConn.Close()
 
+	if err := checkDependency(ctx, conn, "Ledger", ledgerAddr, ledgerv1.LedgerService_ServiceDesc.ServiceName); err != nil {
+		return err
+	}
+	if err := checkDependency(ctx, authConn, "Auth", authAddr, authv1.AuthService_ServiceDesc.ServiceName); err != nil {
+		return err
+	}
+
+	handler := api.NewHandler(ledgerv1.NewLedgerServiceClient(conn), authv1.NewAuthServiceClient(authConn), verifier)
 	server := &http.Server{
 		Addr:    ":" + port,
-		Handler: api.LoggingMiddleware(api.TimeoutMiddleware(timeout, api.NewHandler(ledgerv1.NewLedgerServiceClient(conn)).Routes())),
+		Handler: api.LoggingMiddleware(api.TimeoutMiddleware(timeout, handler.Routes())),
 	}
 	serverErr := make(chan error, 1)
 	log.Printf("Gateway service started on :%s", port)
@@ -90,6 +99,20 @@ func run(ctx context.Context) error {
 		}
 		return nil
 	}
+}
+
+func checkDependency(ctx context.Context, conn *grpc.ClientConn, name, addr, service string) error {
+	startupCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	readiness, err := healthpb.NewHealthClient(conn).Check(startupCtx, &healthpb.HealthCheckRequest{Service: service}, grpc.WaitForReady(true))
+	if err != nil {
+		return fmt.Errorf("check %s at %s: %w", name, addr, err)
+	}
+	if readiness.GetStatus() != healthpb.HealthCheckResponse_SERVING {
+		return fmt.Errorf("%s at %s is not serving: %s", name, addr, readiness.GetStatus())
+	}
+	log.Printf("Gateway connected to %s at %s", name, addr)
+	return nil
 }
 
 func requestTimeout() (time.Duration, error) {

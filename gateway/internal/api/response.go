@@ -2,8 +2,19 @@ package api
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 )
+
+func decodeJSON(r io.Reader, value any) bool {
+	decoder := json.NewDecoder(r)
+	return decoder.Decode(value) == nil && decoder.Decode(new(json.RawMessage)) == io.EOF
+}
+
+func writeBearerError(w http.ResponseWriter) {
+	w.Header().Set("WWW-Authenticate", "Bearer")
+	writeError(w, http.StatusUnauthorized, "invalid or missing access token")
+}
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")

@@ -2,6 +2,11 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/pem"
 	"strings"
 	"testing"
 	"time"
@@ -18,7 +23,17 @@ func TestRunStopsOnInitializationError(t *testing.T) {
 	t.Setenv("GATEWAY_PORT", "")
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	err := run(ctx)
+	t.Setenv("JWT_PUBLIC_KEY_B64", "")
+	if err := run(ctx); err == nil || !strings.HasPrefix(err.Error(), "initialize Gateway JWT verification:") {
+		t.Fatalf("run() error = %v, want missing public key error", err)
+	}
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	public := pem.EncodeToMemory(&pem.Block{Type: "RSA PUBLIC KEY", Bytes: x509.MarshalPKCS1PublicKey(&key.PublicKey)})
+	t.Setenv("JWT_PUBLIC_KEY_B64", base64.StdEncoding.EncodeToString(public))
+	err = run(ctx)
 	if status.Code(err) != codes.Canceled || !strings.HasPrefix(err.Error(), "check Ledger at localhost:50051:") {
 		t.Fatalf("run() error = %v, want Ledger readiness error", err)
 	}

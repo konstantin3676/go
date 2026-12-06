@@ -19,27 +19,29 @@ import (
 const bulkPath = "/api/transactions/bulk"
 
 func TestImportTransactionsHandlerMixed(t *testing.T) {
-	want := ImportSummary{Accepted: 1, Rejected: 1, Errors: []ImportError{
-		{Index: 1, Error: "transaction amount must be positive"},
+	want := ImportSummary{Accepted: 1, Rejected: 2, Errors: []ImportError{
+		{Index: 0, Error: "invalid transaction category"},
+		{Index: 1, Error: "amount or limit must be between 0.01 and 999999999999.99 in whole kopecks"},
 	}}
 	svc := &clientStub{importTransactions: func(ctx context.Context, req *ledgerv1.ImportTransactionsRequest) (*ledgerv1.ImportTransactionsResponse, error) {
 		wantReq := &ledgerv1.ImportTransactionsRequest{
 			Transactions: []*ledgerv1.CreateTransactionRequest{
-				{Amount: 18, Category: "food", Description: "lunch", Date: "2025-09-10"},
-				{Amount: -1, Category: "books"},
+				{AmountMinor: 100},
+				{AmountMinor: 1800, Category: "food", Description: "lunch", Date: "2025-09-10"},
 			},
 			Workers: 3,
 		}
-		if ctx != t.Context() || !proto.Equal(req, wantReq) {
-			t.Fatalf("import args = %+v, context forwarded = %v", req, ctx == t.Context())
+		if !forwarded(ctx, t) || !proto.Equal(req, wantReq) {
+			t.Fatalf("import args = %+v, context forwarded = %v", req, forwarded(ctx, t))
 		}
 		return &ledgerv1.ImportTransactionsResponse{Accepted: 1, Rejected: 1, Errors: []*ledgerv1.ImportTransactionError{
-			{Index: 1, Error: "transaction amount must be positive"},
+			{Index: 0, Error: "invalid transaction category"},
 		}}, nil
 	}}
-	response := performJSONRequest(t, NewHandler(svc).Routes(), http.MethodPost, bulkPath+"?workers=3", `[
-		{"amount":18,"category":"food","description":"lunch","date":"2025-09-10"},
-		{"amount":-1,"category":"books"}
+	response := performJSONRequest(t, testHandler(t, svc).Routes(), http.MethodPost, bulkPath+"?workers=3", `[
+		{"amount":1},
+		{"amount":-1,"category":"books"},
+		{"amount":18,"category":"food","description":"lunch","date":"2025-09-10"}
 	]`)
 	requireImportSummary(t, response.Code, response.Body.Bytes(), want)
 	requireJSONContentType(t, response)
@@ -53,7 +55,7 @@ func TestImportTransactionsHandlerEmptyAndDefaultWorkers(t *testing.T) {
 		}
 		return &ledgerv1.ImportTransactionsResponse{}, nil
 	}}
-	response := performJSONRequest(t, NewHandler(svc).Routes(), http.MethodPost, bulkPath, `[]`)
+	response := performJSONRequest(t, testHandler(t, svc).Routes(), http.MethodPost, bulkPath, `[]`)
 	requireImportSummary(t, response.Code, response.Body.Bytes(), want)
 	if got := response.Body.String(); got != "{\"accepted\":0,\"rejected\":0,\"errors\":[]}\n" {
 		t.Fatalf("unexpected JSON shape: %s", got)
@@ -61,7 +63,7 @@ func TestImportTransactionsHandlerEmptyAndDefaultWorkers(t *testing.T) {
 }
 
 func TestImportTransactionsHandlerInvalidInput(t *testing.T) {
-	router := NewHandler(&clientStub{}).Routes()
+	router := testHandler(t, &clientStub{}).Routes()
 	for _, body := range []string{``, `{}`, `null`, `[null]`, `[1]`, `[{"amount":"18"}]`, `[`, `[] {}`} {
 		t.Run("body="+body, func(t *testing.T) {
 			response := performJSONRequest(t, router, http.MethodPost, bulkPath, body)
@@ -80,8 +82,8 @@ func TestImportTransactionsHandlerCancellation(t *testing.T) {
 	svc := &clientStub{importTransactions: func(context.Context, *ledgerv1.ImportTransactionsRequest) (*ledgerv1.ImportTransactionsResponse, error) {
 		return nil, status.Error(codes.Canceled, "canceled by Ledger")
 	}}
-	response := performJSONRequest(t, NewHandler(svc).Routes(), http.MethodPost, bulkPath, `[{"amount":1,"category":"food"}]`)
-	requireErrorResponse(t, response, http.StatusInternalServerError, "internal server error")
+	response := performJSONRequest(t, testHandler(t, svc).Routes(), http.MethodPost, bulkPath, `[{"amount":1,"category":"food"}]`)
+	requireErrorResponse(t, response, http.StatusGatewayTimeout, timeoutMessage)
 }
 
 func TestImportTransactionsHandlerDeadline(t *testing.T) {
@@ -90,7 +92,7 @@ func TestImportTransactionsHandlerDeadline(t *testing.T) {
 			<-ctx.Done()
 			return nil, status.FromContextError(ctx.Err()).Err()
 		}}
-		router := TimeoutMiddleware(time.Second, NewHandler(svc).Routes())
+		router := TimeoutMiddleware(time.Second, testHandler(t, svc).Routes())
 		response := performJSONRequest(t, router, http.MethodPost, bulkPath, `[{"amount":1,"category":"food"}]`)
 		requireErrorResponse(t, response, http.StatusGatewayTimeout, timeoutMessage)
 	})

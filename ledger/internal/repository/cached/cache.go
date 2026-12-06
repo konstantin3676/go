@@ -2,34 +2,47 @@ package cached
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
-	"sync/atomic"
 	"time"
+
+	"ledger/internal/domain"
 
 	"github.com/redis/go-redis/v9"
 )
 
 const cacheTimeout = 100 * time.Millisecond
 
-type cacheVersion struct {
-	namespace  string
-	generation atomic.Uint64
+type Store struct {
+	domain.Repository
+	client *redis.Client
 }
 
-func newCacheVersion() *cacheVersion {
-	return &cacheVersion{namespace: rand.Text()}
+func New(repo domain.Repository, client *redis.Client) *Store {
+	return &Store{Repository: repo, client: client}
 }
 
-func (v *cacheVersion) key(prefix string) string {
-	return fmt.Sprintf("%s:%s:%d", prefix, v.namespace, v.generation.Load())
-}
+var _ domain.Repository = (*Store)(nil)
 
-func (v *cacheVersion) invalidate() {
-	v.generation.Add(1)
+func loadSnapshot[T any](ctx context.Context, s *Store, owner, name, suffix string, ttl time.Duration, load func(context.Context) (domain.Snapshot[T], error)) (domain.Snapshot[T], error) {
+	if s.client == nil {
+		return load(ctx)
+	}
+	revision, err := s.Repository.Revision(ctx, owner)
+	if err != nil {
+		return domain.Snapshot[T]{}, err
+	}
+	key := func(rev int64) string { return fmt.Sprintf("ledger:v1:%s:%s:%d%s", name, owner, rev, suffix) }
+	if items, ok := readJSON[[]T](ctx, s.client, key(revision), name); ok && items != nil {
+		return domain.Snapshot[T]{Revision: revision, Items: items}, nil
+	}
+	snapshot, err := load(ctx)
+	if err == nil {
+		writeJSON(ctx, s.client, key(snapshot.Revision), name, snapshot.Items, ttl)
+	}
+	return snapshot, err
 }
 
 func readJSON[T any](ctx context.Context, client *redis.Client, key, name string) (T, bool) {

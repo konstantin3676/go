@@ -2,49 +2,19 @@ package cached
 
 import (
 	"context"
-	"errors"
 	"reflect"
-	"sync"
 	"testing"
 	"time"
 
 	"ledger/internal/domain"
+	"ledger/internal/repository/memory"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 )
 
-type budgetStub struct {
-	upsert func(context.Context, domain.Budget) error
-	get    func(context.Context, string) (domain.Budget, error)
-	list   func(context.Context) ([]domain.Budget, error)
-}
-
-func (s budgetStub) Upsert(ctx context.Context, budget domain.Budget) error {
-	return s.upsert(ctx, budget)
-}
-
-func (s budgetStub) GetByCategory(ctx context.Context, category string) (domain.Budget, error) {
-	return s.get(ctx, category)
-}
-
-func (s budgetStub) List(ctx context.Context) ([]domain.Budget, error) {
-	return s.list(ctx)
-}
-
-type reportStub func(context.Context, string, string) ([]domain.ReportSummary, error)
-
-func (s reportStub) Summary(ctx context.Context, from, to string) ([]domain.ReportSummary, error) {
-	return s(ctx, from, to)
-}
-
-type transactionStub struct {
-	domain.TransactionRepository
-}
-
-func (transactionStub) Add(_ context.Context, tx domain.Transaction) (domain.Transaction, error) {
-	return tx, nil
-}
+const owner = "11111111-1111-4111-8111-111111111111"
+const otherOwner = "22222222-2222-4222-8222-222222222222"
 
 func cacheClient(t *testing.T) (*miniredis.Miniredis, *redis.Client) {
 	t.Helper()
@@ -54,227 +24,89 @@ func cacheClient(t *testing.T) (*miniredis.Miniredis, *redis.Client) {
 	return server, client
 }
 
-func TestBudgetListCache(t *testing.T) {
+type budgetReader struct {
+	domain.Repository
+	beforeRead func()
+	reads      int
+}
+
+func (r *budgetReader) ListBudgets(ctx context.Context, owner string) (domain.Snapshot[domain.Budget], error) {
+	r.reads++
+	if r.beforeRead != nil {
+		r.beforeRead()
+	}
+	return r.Repository.ListBudgets(ctx, owner)
+}
+
+func TestBudgetCacheUsesSnapshotRevision(t *testing.T) {
 	server, client := cacheClient(t)
-	want := []domain.Budget{{Category: "еда", Limit: 500}}
-	calls := 0
 	ctx := t.Context()
-	repo := NewBudgetRepository(budgetStub{list: func(gotCtx context.Context) ([]domain.Budget, error) {
-		if gotCtx != ctx {
-			t.Fatal("context was not forwarded")
+	store := memory.NewStore()
+	budget := domain.Budget{Category: "еда", Limit: 30}
+	reader := &budgetReader{Repository: store, beforeRead: func() {
+		if err := store.SetBudget(ctx, owner, budget); err != nil {
+			t.Fatal(err)
 		}
-		calls++
-		return want, nil
-	}}, client)
+	}}
+	repo := New(reader, client)
+	want := domain.Snapshot[domain.Budget]{Revision: 1, Items: []domain.Budget{budget}}
 	for range 2 {
-		got, err := repo.List(ctx)
+		got, err := repo.ListBudgets(ctx, owner)
 		if err != nil || !reflect.DeepEqual(got, want) {
-			t.Fatalf("List() = %+v, %v", got, err)
+			t.Fatalf("ListBudgets() = %+v, %v; want %+v", got, err, want)
 		}
 	}
-	key := repo.version.key(budgetsKey)
-	if calls != 1 || server.TTL(key) != 20*time.Second {
-		t.Fatalf("source calls = %d, TTL = %v", calls, server.TTL(key))
+	key := "ledger:v1:budgets:" + owner + ":1"
+	if reader.reads != 1 || !reflect.DeepEqual(server.Keys(), []string{key}) || server.TTL(key) != 20*time.Second {
+		t.Fatalf("reads = %d, cache keys = %v, TTL = %s", reader.reads, server.Keys(), server.TTL(key))
 	}
-	server.FastForward(20 * time.Second)
-	if _, err := repo.List(ctx); err != nil {
-		t.Fatal(err)
+	reader.beforeRead = nil
+	if got, err := repo.ListBudgets(ctx, otherOwner); err != nil || got.Revision != 0 || len(got.Items) != 0 {
+		t.Fatalf("other owner's budgets = %+v, %v", got, err)
 	}
-	if calls != 2 {
-		t.Fatalf("source calls after expiration = %d, want 2", calls)
+	server.SetError("ERR unavailable")
+	if got, err := repo.ListBudgets(ctx, owner); err != nil || !reflect.DeepEqual(got, want) || reader.reads != 3 {
+		t.Fatalf("fallback = %+v, %v; reads = %d", got, err, reader.reads)
 	}
 }
 
-func TestBudgetUpsertInvalidatesCache(t *testing.T) {
-	for _, failed := range []bool{false, true} {
-		name := "success"
-		if failed {
-			name = "source error"
-		}
-		t.Run(name, func(t *testing.T) {
-			server, client := cacheClient(t)
-			want := domain.Budget{Category: "еда", Limit: 500}
-			storageErr := errors.New("upsert failed")
-			repo := NewBudgetRepository(budgetStub{upsert: func(ctx context.Context, got domain.Budget) error {
-				if ctx != t.Context() || got != want {
-					t.Fatal("upsert arguments were not forwarded")
-				}
-				if failed {
-					return storageErr
-				}
-				return nil
-			}, list: func(context.Context) ([]domain.Budget, error) {
-				return []domain.Budget{want}, nil
-			}}, client)
-			key := repo.version.key(budgetsKey)
-			server.Set(key, "[]")
-			server.SetError("ERR cache unavailable")
-			err := repo.Upsert(t.Context(), want)
-			server.SetError("")
-			got, listErr := repo.List(t.Context())
-			if listErr != nil {
-				t.Fatal(listErr)
-			}
-			if failed {
-				if !errors.Is(err, storageErr) || len(got) != 0 {
-					t.Fatalf("failed upsert must preserve cache; budgets = %v, error = %v", got, err)
-				}
-			} else if err != nil || !reflect.DeepEqual(got, []domain.Budget{want}) {
-				t.Fatalf("successful upsert must invalidate cache; budgets = %v, error = %v", got, err)
-			}
-		})
-	}
-}
-
-func TestBudgetGetByCategoryBypassesCache(t *testing.T) {
+func TestSummaryCacheUsesOwnerRevisionAndDates(t *testing.T) {
 	server, client := cacheClient(t)
-	want := domain.Budget{Category: "еда", Limit: 500}
-	repo := NewBudgetRepository(budgetStub{get: func(ctx context.Context, category string) (domain.Budget, error) {
-		if ctx != t.Context() || category != want.Category {
-			t.Fatal("get arguments were not forwarded")
+	ctx := t.Context()
+	repo := New(memory.NewStore(), client)
+	const date = "2025-09-10"
+	tx := domain.Transaction{Category: "еда", CategoryKey: "еда", Date: date, Amount: 10}
+	for _, id := range []string{owner, otherOwner} {
+		if _, err := repo.AddTransaction(ctx, id, tx); err != nil {
+			t.Fatal(err)
 		}
-		return want, nil
-	}}, client)
-	server.Set(repo.version.key(budgetsKey), `[{"category":"еда","limit":100}]`)
-	got, err := repo.GetByCategory(t.Context(), want.Category)
-	if err != nil || got != want {
-		t.Fatalf("GetByCategory() = %+v, %v; want current budget", got, err)
+		tx.Amount = 20
 	}
-}
-
-func TestReportCache(t *testing.T) {
-	server, client := cacheClient(t)
-	want := []domain.ReportSummary{{Category: "еда", Amount: 250}}
-	calls := 0
-	repo := NewReportRepository(reportStub(func(ctx context.Context, from, to string) ([]domain.ReportSummary, error) {
-		if ctx != t.Context() || from != "2025-09-01" || to != "2025-09-30" {
-			t.Fatal("summary arguments were not forwarded")
+	check := func(id, from, to, amount string) {
+		t.Helper()
+		got, err := repo.Summary(ctx, id, from, to)
+		want := []domain.ReportSummary{}
+		if amount != "" {
+			want = append(want, domain.ReportSummary{Category: "еда", AmountDecimal: amount})
 		}
-		calls++
-		return want, nil
-	}), client)
-	for range 2 {
-		got, err := repo.Summary(t.Context(), "2025-09-01", "2025-09-30")
-		if err != nil || !reflect.DeepEqual(got, want) {
-			t.Fatalf("Summary() = %+v, %v", got, err)
+		if err != nil || !reflect.DeepEqual(got.Items, want) {
+			t.Fatalf("Summary(%s, %s, %s) = %+v, %v; want %+v", id, from, to, got, err, want)
 		}
 	}
-	key := repo.version.key("report:summary:2025-09-01:2025-09-30")
-	if calls != 1 || server.TTL(key) != 30*time.Second {
-		t.Fatalf("source calls = %d, TTL = %v", calls, server.TTL(key))
-	}
-	server.FastForward(30 * time.Second)
-	if _, err := repo.Summary(t.Context(), "2025-09-01", "2025-09-30"); err != nil {
+	check(owner, date, date, "0.10")
+	check(otherOwner, date, date, "0.20")
+	check(owner, "2025-09-09", "2025-09-09", "")
+	if _, err := repo.AddTransaction(ctx, owner, tx); err != nil {
 		t.Fatal(err)
 	}
-	if calls != 2 {
-		t.Fatalf("source calls after expiration = %d, want 2", calls)
+	check(owner, date, date, "0.30")
+	check(otherOwner, date, date, "0.20")
+	if keys := server.Keys(); len(keys) != 4 {
+		t.Fatalf("summary keys = %v; want four snapshots", keys)
 	}
-}
-
-func TestReportInFlightDuringInvalidation(t *testing.T) {
-	_, client := cacheClient(t)
-	started := make(chan struct{})
-	resume := make(chan struct{})
-	saved := make(chan struct{})
-	reports := NewReportRepository(reportStub(func(context.Context, string, string) ([]domain.ReportSummary, error) {
-		select {
-		case <-saved:
-			return []domain.ReportSummary{{Category: "еда", Amount: 200}}, nil
-		default:
-			close(started)
-			<-resume
-			return []domain.ReportSummary{{Category: "еда", Amount: 100}}, nil
+	for _, key := range server.Keys() {
+		if got := server.TTL(key); got != 30*time.Second {
+			t.Errorf("TTL(%s) = %s; want 30s", key, got)
 		}
-	}), client)
-	txs := NewTransactionRepository(transactionStub{}, reports)
-	const from, to = "2025-09-01", "2025-09-30"
-	var pending sync.WaitGroup
-	pending.Go(func() {
-		if _, err := reports.Summary(t.Context(), from, to); err != nil {
-			t.Error(err)
-		}
-	})
-	<-started
-	_, err := txs.Add(t.Context(), domain.Transaction{})
-	close(saved)
-	close(resume)
-	pending.Wait()
-	if err != nil {
-		t.Fatal(err)
 	}
-	got, err := reports.Summary(t.Context(), from, to)
-	if err != nil || len(got) != 1 || got[0].Amount != 200 {
-		t.Fatalf("Summary() = %+v, %v; want current report", got, err)
-	}
-}
-
-func TestRepositoriesWithoutRedis(t *testing.T) {
-	want := []domain.Budget{{Category: "еда", Limit: 500}}
-	repo := NewBudgetRepository(budgetStub{
-		list:   func(context.Context) ([]domain.Budget, error) { return want, nil },
-		upsert: func(context.Context, domain.Budget) error { return nil },
-	}, nil)
-	if got, err := repo.List(t.Context()); err != nil || !reflect.DeepEqual(got, want) {
-		t.Fatalf("List() = %+v, %v", got, err)
-	}
-	if err := repo.Upsert(t.Context(), want[0]); err != nil {
-		t.Fatal(err)
-	}
-	wantReport := []domain.ReportSummary{{Category: "еда", Amount: 100}}
-	report := NewReportRepository(reportStub(func(context.Context, string, string) ([]domain.ReportSummary, error) {
-		return wantReport, nil
-	}), nil)
-	if got, err := report.Summary(t.Context(), "2025-09-01", "2025-09-30"); err != nil || !reflect.DeepEqual(got, wantReport) {
-		t.Fatalf("Summary() = %+v, %v", got, err)
-	}
-}
-
-func TestCacheFailures(t *testing.T) {
-	wantBudgets := []domain.Budget{{Category: "еда", Limit: 500}}
-	list := func(context.Context) ([]domain.Budget, error) { return wantBudgets, nil }
-	t.Run("invalid JSON", func(t *testing.T) {
-		server, client := cacheClient(t)
-		repo := NewBudgetRepository(budgetStub{list: list}, client)
-		key := repo.version.key(budgetsKey)
-		server.Set(key, "not JSON")
-		got, err := repo.List(t.Context())
-		if err != nil || !reflect.DeepEqual(got, wantBudgets) {
-			t.Fatalf("List() = %v, %v; want data from source", got, err)
-		}
-		if cached, err := server.Get(key); err != nil || cached == "not JSON" {
-			t.Fatal("invalid JSON was not replaced")
-		}
-	})
-	t.Run("read error", func(t *testing.T) {
-		_, client := cacheClient(t)
-		_ = client.Close()
-		got, err := NewBudgetRepository(budgetStub{list: list}, client).List(t.Context())
-		if err != nil || !reflect.DeepEqual(got, wantBudgets) {
-			t.Fatalf("List() = %v, %v; want data from source", got, err)
-		}
-	})
-	t.Run("write error", func(t *testing.T) {
-		_, client := cacheClient(t)
-		repo := NewBudgetRepository(budgetStub{list: func(context.Context) ([]domain.Budget, error) {
-			_ = client.Close()
-			return wantBudgets, nil
-		}}, client)
-		got, err := repo.List(t.Context())
-		if err != nil || !reflect.DeepEqual(got, wantBudgets) {
-			t.Fatalf("List() = %v, %v; want data from source", got, err)
-		}
-	})
-	t.Run("source error", func(t *testing.T) {
-		server, client := cacheClient(t)
-		server.SetError("ERR cache unavailable")
-		want := errors.New("source failed")
-		repo := NewBudgetRepository(budgetStub{list: func(context.Context) ([]domain.Budget, error) { return nil, want }}, client)
-		if _, err := repo.List(t.Context()); !errors.Is(err, want) {
-			t.Fatalf("error = %v, want source error", err)
-		}
-		if len(server.Keys()) != 0 {
-			t.Fatal("failed result must not be cached")
-		}
-	})
 }

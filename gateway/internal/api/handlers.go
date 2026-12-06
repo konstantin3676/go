@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"time"
 
+	authv1 "gateway/auth/v1"
 	ledgerv1 "gateway/ledger/v1"
 
 	"google.golang.org/grpc/codes"
@@ -13,22 +14,26 @@ import (
 )
 
 type Handler struct {
-	client ledgerv1.LedgerServiceClient
+	client   ledgerv1.LedgerServiceClient
+	auth     authv1.AuthServiceClient
+	verifier *TokenVerifier
 }
 
-func NewHandler(client ledgerv1.LedgerServiceClient) *Handler {
-	return &Handler{client: client}
+func NewHandler(client ledgerv1.LedgerServiceClient, auth authv1.AuthServiceClient, verifier *TokenVerifier) *Handler {
+	return &Handler{client: client, auth: auth, verifier: verifier}
 }
 
 func (h *Handler) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ping", handlePing)
-	mux.HandleFunc("POST /api/transactions", h.HandleCreateTransaction)
-	mux.HandleFunc("POST /api/transactions/bulk", h.HandleImportTransactions)
-	mux.HandleFunc("GET /api/transactions", h.HandleListTransactions)
-	mux.HandleFunc("POST /api/budgets", h.HandleCreateBudget)
-	mux.HandleFunc("GET /api/budgets", h.HandleListBudgets)
-	mux.HandleFunc("GET /api/reports/summary", h.HandleReportSummary)
+	mux.HandleFunc("POST /api/auth/register", h.handleRegister)
+	mux.HandleFunc("POST /api/auth/login", h.handleLogin)
+	mux.HandleFunc("POST /api/transactions", h.requireBearer(h.HandleCreateTransaction))
+	mux.HandleFunc("POST /api/transactions/bulk", h.requireBearer(h.HandleImportTransactions))
+	mux.HandleFunc("GET /api/transactions", h.requireBearer(h.HandleListTransactions))
+	mux.HandleFunc("POST /api/budgets", h.requireBearer(h.HandleCreateBudget))
+	mux.HandleFunc("GET /api/budgets", h.requireBearer(h.HandleListBudgets))
+	mux.HandleFunc("GET /api/reports/summary", h.requireBearer(h.HandleReportSummary))
 	return mux
 }
 
@@ -39,12 +44,17 @@ func handlePing(w http.ResponseWriter, _ *http.Request) {
 
 func (h *Handler) HandleCreateTransaction(w http.ResponseWriter, r *http.Request) {
 	var req CreateTransactionRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if !decodeJSON(r.Body, &req) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 
-	created, err := h.client.AddTransaction(r.Context(), req.toProto())
+	rpcReq, err := req.toProto()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	created, err := h.client.AddTransaction(r.Context(), rpcReq)
 	if err != nil {
 		writeRPCError(w, err)
 		return
@@ -71,12 +81,17 @@ func (h *Handler) HandleListTransactions(w http.ResponseWriter, r *http.Request)
 
 func (h *Handler) HandleCreateBudget(w http.ResponseWriter, r *http.Request) {
 	var req CreateBudgetRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if !decodeJSON(r.Body, &req) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 
-	budget, err := h.client.SetBudget(r.Context(), req.toProto())
+	minor, err := req.Limit.minor()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	budget, err := h.client.SetBudget(r.Context(), &ledgerv1.CreateBudgetRequest{Category: req.Category, LimitMinor: minor})
 	if err != nil {
 		writeRPCError(w, err)
 		return
@@ -124,9 +139,9 @@ func (h *Handler) HandleReportSummary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	summary := report.GetTotals()
-	if summary == nil {
-		summary = map[string]float64{}
+	summary := make(map[string]json.Number, len(report.GetTotalsDecimal()))
+	for category, decimal := range report.GetTotalsDecimal() {
+		summary[category] = json.Number(decimal)
 	}
 	writeJSON(w, http.StatusOK, summary)
 }
@@ -134,14 +149,14 @@ func (h *Handler) HandleReportSummary(w http.ResponseWriter, r *http.Request) {
 func writeRPCError(w http.ResponseWriter, err error) {
 	rpcStatus := status.Convert(err)
 	switch rpcStatus.Code() {
-	case codes.DeadlineExceeded:
+	case codes.DeadlineExceeded, codes.Canceled:
 		writeError(w, http.StatusGatewayTimeout, timeoutMessage)
 	case codes.InvalidArgument:
 		writeError(w, http.StatusBadRequest, rpcStatus.Message())
-	case codes.FailedPrecondition, codes.Aborted:
+	case codes.Unauthenticated:
+		writeBearerError(w)
+	case codes.FailedPrecondition:
 		writeError(w, http.StatusConflict, "budget exceeded")
-	case codes.Internal:
-		writeError(w, http.StatusInternalServerError, rpcStatus.Message())
 	default:
 		writeError(w, http.StatusInternalServerError, "internal server error")
 	}

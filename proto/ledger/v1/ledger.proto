@@ -12,11 +12,13 @@ message Transaction {
   string category = 3;
   string description = 4;
   string date = 5;
+  int64 amount_minor = 6;
 }
 
 message Budget {
   string category = 1;
   double limit = 2;
+  int64 limit_minor = 3;
 }
 
 message CreateTransactionRequest {
@@ -24,11 +26,13 @@ message CreateTransactionRequest {
   string category = 2;
   string description = 3;
   string date = 4;
+  int64 amount_minor = 5;
 }
 
 message CreateBudgetRequest {
   string category = 1;
   double limit = 2;
+  int64 limit_minor = 3;
 }
 
 message ListTransactionsResponse {
@@ -46,6 +50,7 @@ message ReportSummaryRequest {
 
 message ReportSummaryResponse {
   map<string, double> totals = 1;
+  map<string, string> totals_decimal = 2;
 }
 
 message ImportTransactionsRequest {

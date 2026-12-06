@@ -7,6 +7,7 @@ import (
 
 type (
 	Budget          = domain.Budget
+	Money           = domain.Money
 	Transaction     = domain.Transaction
 	ImportSummary   = service.ImportSummary
 	ImportError     = service.ImportError
@@ -18,5 +19,4 @@ type (
 
 var (
 	ErrBudgetExceeded = domain.ErrBudgetExceeded
-	ErrBudgetNotFound = domain.ErrBudgetNotFound
 )

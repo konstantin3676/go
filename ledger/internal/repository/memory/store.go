@@ -1,9 +1,10 @@
-// Package memory provides isolated in-memory repositories for tests.
-// Production uses PostgreSQL and does not fall back to in-memory storage.
+// Package memory provides isolated in-memory storage for tests.
 package memory
 
 import (
 	"context"
+	"fmt"
+	"math/big"
 	"sort"
 	"sync"
 
@@ -11,111 +12,134 @@ import (
 )
 
 type Store struct {
-	mu           sync.RWMutex
+	mu     sync.RWMutex
+	owners map[string]*account
+	lastID int64
+}
+
+type account struct {
+	revision     int64
 	budgets      map[string]domain.Budget
 	transactions []domain.Transaction
 }
 
-func NewStore() *Store {
-	return &Store{budgets: make(map[string]domain.Budget)}
+var _ domain.Repository = (*Store)(nil)
+
+func NewStore() *Store { return &Store{owners: make(map[string]*account)} }
+
+func (s *Store) account(owner string) *account {
+	a := s.owners[owner]
+	if a == nil {
+		a = &account{budgets: make(map[string]domain.Budget)}
+		s.owners[owner] = a
+	}
+	return a
 }
 
-type BudgetRepository struct {
-	store *Store
-}
-
-var _ domain.BudgetRepository = (*BudgetRepository)(nil)
-
-func NewBudgetRepository(store *Store) *BudgetRepository {
-	return &BudgetRepository{store: store}
-}
-
-func (r *BudgetRepository) Upsert(ctx context.Context, budget domain.Budget) error {
+func (s *Store) SetBudget(ctx context.Context, owner string, budget domain.Budget) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	r.store.mu.Lock()
-	defer r.store.mu.Unlock()
-	r.store.budgets[budget.Category] = budget
+	a := s.account(owner)
+	a.budgets[budget.Category] = budget
+	a.revision++
 	return nil
 }
 
-func (r *BudgetRepository) GetByCategory(ctx context.Context, category string) (domain.Budget, error) {
-	if err := ctx.Err(); err != nil {
-		return domain.Budget{}, err
-	}
-	r.store.mu.RLock()
-	defer r.store.mu.RUnlock()
-	budget, found := r.store.budgets[category]
-	if !found {
-		return domain.Budget{}, domain.ErrBudgetNotFound
-	}
-	return budget, nil
-}
-
-func (r *BudgetRepository) List(ctx context.Context) ([]domain.Budget, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	r.store.mu.RLock()
-	result := make([]domain.Budget, 0, len(r.store.budgets))
-	for _, budget := range r.store.budgets {
-		result = append(result, budget)
-	}
-	r.store.mu.RUnlock()
-	sort.Slice(result, func(i, j int) bool { return result[i].Category < result[j].Category })
-	return result, nil
-}
-
-type TransactionRepository struct {
-	store *Store
-}
-
-var _ domain.TransactionRepository = (*TransactionRepository)(nil)
-
-func NewTransactionRepository(store *Store) *TransactionRepository {
-	return &TransactionRepository{store: store}
-}
-
-func (r *TransactionRepository) Add(ctx context.Context, tx domain.Transaction) (domain.Transaction, error) {
+func (s *Store) AddTransaction(ctx context.Context, owner string, tx domain.Transaction) (domain.Transaction, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return domain.Transaction{}, err
 	}
-	r.store.mu.Lock()
-	defer r.store.mu.Unlock()
-	tx.ID = len(r.store.transactions) + 1
-	r.store.transactions = append(r.store.transactions, tx)
+	a := s.account(owner)
+	if budget, ok := a.budgets[tx.CategoryKey]; ok {
+		remaining := budget.Limit - tx.Amount
+		for _, expense := range a.transactions {
+			if remaining < 0 {
+				break
+			}
+			if expense.CategoryKey == tx.CategoryKey {
+				remaining -= expense.Amount
+			}
+		}
+		if remaining < 0 {
+			return domain.Transaction{}, fmt.Errorf("%w for category %q", domain.ErrBudgetExceeded, tx.CategoryKey)
+		}
+	}
+	s.lastID++
+	tx.ID = s.lastID
+	a.transactions = append(a.transactions, tx)
+	a.revision++
 	return tx, nil
 }
 
-func (r *TransactionRepository) List(ctx context.Context) ([]domain.Transaction, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
+func (s *Store) Revision(ctx context.Context, owner string) (int64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if a := s.owners[owner]; a != nil {
+		return a.revision, ctx.Err()
 	}
-	r.store.mu.RLock()
-	result := make([]domain.Transaction, len(r.store.transactions))
-	copy(result, r.store.transactions)
-	r.store.mu.RUnlock()
-	sort.SliceStable(result, func(i, j int) bool {
+	return 0, ctx.Err()
+}
+
+func (s *Store) ListTransactions(ctx context.Context, owner string) ([]domain.Transaction, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := []domain.Transaction{}
+	if a := s.owners[owner]; a != nil {
+		result = append(result, a.transactions...)
+	}
+	sort.Slice(result, func(i, j int) bool {
 		if result[i].Date == result[j].Date {
 			return result[i].ID > result[j].ID
 		}
 		return result[i].Date > result[j].Date
 	})
-	return result, nil
+	return result, ctx.Err()
 }
 
-func (r *TransactionRepository) SumByCategory(ctx context.Context, category string) (float64, error) {
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	r.store.mu.RLock()
-	defer r.store.mu.RUnlock()
-	var sum float64
-	for _, tx := range r.store.transactions {
-		if tx.Category == category {
-			sum += tx.Amount
+func (s *Store) ListBudgets(ctx context.Context, owner string) (domain.Snapshot[domain.Budget], error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := domain.Snapshot[domain.Budget]{Items: []domain.Budget{}}
+	if a := s.owners[owner]; a != nil {
+		result.Revision = a.revision
+		for _, budget := range a.budgets {
+			result.Items = append(result.Items, budget)
 		}
 	}
-	return sum, nil
+	sort.Slice(result.Items, func(i, j int) bool { return result.Items[i].Category < result.Items[j].Category })
+	return result, ctx.Err()
+}
+
+func (s *Store) Summary(ctx context.Context, owner, from, to string) (domain.Snapshot[domain.ReportSummary], error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := domain.Snapshot[domain.ReportSummary]{Items: []domain.ReportSummary{}}
+	a := s.owners[owner]
+	if a == nil {
+		return result, ctx.Err()
+	}
+	result.Revision = a.revision
+	totals := make(map[string]*big.Int)
+	for _, tx := range a.transactions {
+		if tx.Date < from || tx.Date > to {
+			continue
+		}
+		total := totals[tx.CategoryKey]
+		if total == nil {
+			total = new(big.Int)
+			totals[tx.CategoryKey] = total
+		}
+		total.Add(total, big.NewInt(int64(tx.Amount)))
+	}
+	for category, total := range totals {
+		whole, cents := total.QuoRem(total, big.NewInt(100), new(big.Int))
+		result.Items = append(result.Items, domain.ReportSummary{Category: category, AmountDecimal: fmt.Sprintf("%s.%02d", whole, cents.Int64())})
+	}
+	sort.Slice(result.Items, func(i, j int) bool { return result.Items[i].Category < result.Items[j].Category })
+	return result, ctx.Err()
 }

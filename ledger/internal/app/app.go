@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"ledger/internal/domain"
 	"ledger/internal/repository/cached"
 	"ledger/internal/repository/pg"
 	"ledger/internal/service"
@@ -32,7 +33,15 @@ func newWithConfig(ctx context.Context, cfg config, openDB func(string, string) 
 		_ = db.Close()
 		return nil, nil, fmt.Errorf("ping PostgreSQL: %w", err)
 	}
+	if _, err := db.ExecContext(ctx, `SELECT owner_id, revision FROM ledger_accounts LIMIT 0`); err != nil {
+		_ = db.Close()
+		return nil, nil, fmt.Errorf("check owner-scoped Ledger schema: %w", err)
+	}
 
+	var repo domain.Repository = pg.New(db)
+	if cfg.redisAddr == "" {
+		return service.New(repo), sync.OnceValue(db.Close), nil
+	}
 	client := redis.NewClient(&redis.Options{
 		ContextTimeoutEnabled: true,
 		Addr:                  cfg.redisAddr,
@@ -42,19 +51,7 @@ func newWithConfig(ctx context.Context, cfg config, openDB func(string, string) 
 		DialerRetries:         1,
 	})
 
-	reports := cached.NewReportRepository(service.NewReportCalculator(pg.NewReportRepository(db)), client)
-	svc := service.New(
-		cached.NewBudgetRepository(pg.NewBudgetRepository(db), client),
-		cached.NewTransactionRepository(pg.NewTransactionRepository(db), reports),
-		reports,
-	)
-	var once sync.Once
-	var closeErr error
-	closeFn := func() error {
-		once.Do(func() {
-			closeErr = errors.Join(client.Close(), db.Close())
-		})
-		return closeErr
-	}
-	return svc, closeFn, nil
+	return service.New(cached.New(repo, client)), sync.OnceValue(func() error {
+		return errors.Join(client.Close(), db.Close())
+	}), nil
 }

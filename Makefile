@@ -11,10 +11,12 @@ build: check-ledger-go
 	mkdir -p bin
 	go -C gateway build -o ../bin/gateway .
 	GOTOOLCHAIN=local "$(LEDGER_GO)" -C ledger build -o ../bin/ledger ./cmd
+	go -C auth build -o ../bin/auth ./cmd
 
 test: check-ledger-go
 	go -C gateway test ./...
 	GOTOOLCHAIN=local "$(LEDGER_GO)" -C ledger test ./...
+	go -C auth test ./...
 
 check-ledger-go:
 	@version=$$(GOTOOLCHAIN=local "$(LEDGER_GO)" env GOVERSION) || exit 1; \

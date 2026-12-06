@@ -26,6 +26,23 @@ services:
       timeout: 3s
       retries: 10
 
+  auth:
+    profiles: [auth]
+    build:
+      context: ./auth
+    environment:
+      DATABASE_URL: "${AUTH_DATABASE_URL:-postgres://postgres:postgres@db:5432/cashapp?sslmode=disable}"
+      AUTH_LISTEN_ADDR: "${AUTH_LISTEN_ADDR:-:50052}"
+      JWT_PRIVATE_KEY_B64: "${JWT_PRIVATE_KEY_B64:-}"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "./auth", "healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
   ledger:
     build:
       context: ./ledger

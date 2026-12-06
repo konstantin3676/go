@@ -1,0 +1,11 @@
+**
+!go.mod
+!go.sum
+!auth/
+!auth/v1/
+!auth/v1/*.pb.go
+!cmd/
+!cmd/*.go
+!internal/
+!internal/**/
+!internal/**/*.go

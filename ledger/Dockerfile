@@ -1,4 +1,5 @@
 FROM golang:1.25-alpine AS builder
+ENV GOTOOLCHAIN=local
 WORKDIR /src/ledger
 
 COPY go.mod go.sum ./

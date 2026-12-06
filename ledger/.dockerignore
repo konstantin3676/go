@@ -1,0 +1,11 @@
+.git
+Dockerfile*
+.dockerignore
+**/.env*
+**/*.log*
+coverage/
+node_modules/
+bin/
+**/*.exe
+**/*.test
+**/*.out

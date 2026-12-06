@@ -81,6 +81,25 @@ message ImportTransactionsResponse {
   repeated ImportTransactionError errors = 3;
 }
 
+message ImportTransactionsCSVRequest {
+  bytes content = 1;
+}
+
+message ImportTransactionCSVError {
+  int64 line = 1;
+  string error = 2;
+}
+
+message ImportTransactionsCSVResponse {
+  int64 accepted = 1;
+  int64 rejected = 2;
+  repeated ImportTransactionCSVError errors = 3;
+}
+
+message ExportTransactionsCSVResponse {
+  bytes content = 1;
+}
+
 service LedgerService {
   rpc AddTransaction(CreateTransactionRequest) returns (Transaction);
   rpc ListTransactions(google.protobuf.Empty) returns (ListTransactionsResponse);
@@ -88,4 +107,6 @@ service LedgerService {
   rpc ListBudgets(google.protobuf.Empty) returns (ListBudgetsResponse);
   rpc GetReportSummary(ReportSummaryRequest) returns (ReportSummaryResponse);
   rpc ImportTransactions(ImportTransactionsRequest) returns (ImportTransactionsResponse);
+  rpc ImportTransactionsCSV(ImportTransactionsCSVRequest) returns (ImportTransactionsCSVResponse);
+  rpc ExportTransactionsCSV(google.protobuf.Empty) returns (stream ExportTransactionsCSVResponse);
 }

@@ -12,6 +12,8 @@ type Service interface {
 	ListBudgets(context.Context, string) ([]domain.Budget, error)
 	AddTransaction(context.Context, string, domain.Transaction) (domain.Transaction, error)
 	ImportTransactions(context.Context, string, []domain.Transaction, int) (ImportSummary, error)
+	ImportTransactionsCSV(context.Context, string, []byte) (ImportSummary, error)
+	ExportTransactionsCSV(context.Context, string, io.Writer) error
 	ListTransactions(context.Context, string) ([]domain.Transaction, error)
 	GetReportSummary(context.Context, string, string, string) (domain.ReportSummary, error)
 	LoadBudgets(context.Context, string, io.Reader) error

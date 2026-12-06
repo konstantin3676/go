@@ -31,6 +31,8 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("POST /api/auth/login", h.handleLogin)
 	mux.HandleFunc("POST /api/transactions", h.requireBearer(h.HandleCreateTransaction))
 	mux.HandleFunc("POST /api/transactions/bulk", h.requireBearer(h.HandleImportTransactions))
+	mux.HandleFunc("POST /api/transactions/import.csv", h.requireBearer(h.HandleImportTransactionsCSV))
+	mux.HandleFunc("GET "+csvExportPath, h.requireBearer(h.HandleExportTransactionsCSV))
 	mux.HandleFunc("GET /api/transactions", h.requireBearer(h.HandleListTransactions))
 	mux.HandleFunc("POST /api/budgets", h.requireBearer(h.HandleCreateBudget))
 	mux.HandleFunc("GET /api/budgets", h.requireBearer(h.HandleListBudgets))

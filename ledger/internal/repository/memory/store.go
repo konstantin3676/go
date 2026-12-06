@@ -101,6 +101,25 @@ func (s *Store) ListTransactions(ctx context.Context, owner string) ([]domain.Tr
 	return result, ctx.Err()
 }
 
+func (s *Store) WalkTransactions(ctx context.Context, owner string, visit func(domain.Transaction) error) error {
+	s.mu.RLock()
+	var transactions []domain.Transaction
+	if a := s.owners[owner]; a != nil {
+		// Existing elements never change; concurrent appends are outside this snapshot.
+		transactions = a.transactions
+	}
+	s.mu.RUnlock()
+	for _, tx := range transactions {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := visit(tx); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
 func (s *Store) ListBudgets(ctx context.Context, owner string) (domain.Snapshot[domain.Budget], error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

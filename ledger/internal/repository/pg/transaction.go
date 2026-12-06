@@ -43,23 +43,43 @@ func (s *Store) AddTransaction(ctx context.Context, owner string, expense domain
 }
 
 func (s *Store) ListTransactions(ctx context.Context, owner string) ([]domain.Transaction, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, (amount * 100)::bigint, category, category_key, COALESCE(description, ''), to_char(date, 'YYYY-MM-DD')
-		FROM expenses WHERE owner_id = $1::text::uuid ORDER BY date DESC, id DESC`, owner)
-	if err != nil {
-		return nil, fmt.Errorf("list transactions: %w", err)
-	}
-	defer rows.Close()
 	result := []domain.Transaction{}
-	for rows.Next() {
-		var tx domain.Transaction
-		if err := rows.Scan(&tx.ID, &tx.Amount, &tx.Category, &tx.CategoryKey, &tx.Description, &tx.Date); err != nil {
-			return nil, fmt.Errorf("scan transaction: %w", err)
-		}
+	err := s.walkTransactions(ctx, owner, "date DESC, id DESC", func(tx domain.Transaction) error {
 		result = append(result, tx)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate transactions: %w", err)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return result, nil
+}
+
+func (s *Store) WalkTransactions(ctx context.Context, owner string, visit func(domain.Transaction) error) error {
+	return s.walkTransactions(ctx, owner, "id", visit)
+}
+
+func (s *Store) walkTransactions(ctx context.Context, owner, order string, visit func(domain.Transaction) error) error {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, (amount * 100)::bigint, category, category_key, COALESCE(description, ''), to_char(date, 'YYYY-MM-DD')
+		FROM expenses WHERE owner_id = $1::text::uuid ORDER BY `+order, owner)
+	if err != nil {
+		return fmt.Errorf("list transactions: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var tx domain.Transaction
+		if err := rows.Scan(&tx.ID, &tx.Amount, &tx.Category, &tx.CategoryKey, &tx.Description, &tx.Date); err != nil {
+			return fmt.Errorf("scan transaction: %w", err)
+		}
+		if err := visit(tx); err != nil {
+			return err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate transactions: %w", err)
+	}
+	return ctx.Err()
 }

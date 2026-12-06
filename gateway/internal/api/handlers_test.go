@@ -75,6 +75,7 @@ type clientStub struct {
 	listBudgets        func(context.Context) (*ledgerv1.ListBudgetsResponse, error)
 	addTransaction     func(context.Context, *ledgerv1.CreateTransactionRequest) (*ledgerv1.Transaction, error)
 	importTransactions func(context.Context, *ledgerv1.ImportTransactionsRequest) (*ledgerv1.ImportTransactionsResponse, error)
+	exportCSV          func(context.Context) (ledgerv1.LedgerService_ExportTransactionsCSVClient, error)
 	listTransactions   func(context.Context) (*ledgerv1.ListTransactionsResponse, error)
 	report             func(context.Context, *ledgerv1.ReportSummaryRequest) (*ledgerv1.ReportSummaryResponse, error)
 }
@@ -93,6 +94,14 @@ func (s *clientStub) AddTransaction(ctx context.Context, tx *ledgerv1.CreateTran
 
 func (s *clientStub) ImportTransactions(ctx context.Context, req *ledgerv1.ImportTransactionsRequest, _ ...grpc.CallOption) (*ledgerv1.ImportTransactionsResponse, error) {
 	return s.importTransactions(ctx, req)
+}
+
+func (s *clientStub) ImportTransactionsCSV(context.Context, *ledgerv1.ImportTransactionsCSVRequest, ...grpc.CallOption) (*ledgerv1.ImportTransactionsCSVResponse, error) {
+	panic("unexpected CSV import")
+}
+
+func (s *clientStub) ExportTransactionsCSV(ctx context.Context, _ *emptypb.Empty, _ ...grpc.CallOption) (ledgerv1.LedgerService_ExportTransactionsCSVClient, error) {
+	return s.exportCSV(ctx)
 }
 
 func (s *clientStub) ListTransactions(ctx context.Context, _ *emptypb.Empty, _ ...grpc.CallOption) (*ledgerv1.ListTransactionsResponse, error) {

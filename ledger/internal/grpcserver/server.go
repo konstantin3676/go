@@ -1,6 +1,7 @@
 package grpcserver
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log"
@@ -144,6 +145,52 @@ func (s *Server) ImportTransactions(ctx context.Context, req *ledgerv1.ImportTra
 	return response, nil
 }
 
+func (s *Server) ImportTransactionsCSV(ctx context.Context, req *ledgerv1.ImportTransactionsCSVRequest) (*ledgerv1.ImportTransactionsCSVResponse, error) {
+	owner, err := s.owner(ctx)
+	if err != nil {
+		return nil, err
+	}
+	summary, err := s.service.ImportTransactionsCSV(ctx, owner, req.GetContent())
+	if err != nil {
+		return nil, rpcError(err)
+	}
+	response := &ledgerv1.ImportTransactionsCSVResponse{
+		Accepted: int64(summary.Accepted),
+		Rejected: int64(summary.Rejected),
+		Errors:   make([]*ledgerv1.ImportTransactionCSVError, 0, len(summary.Errors)),
+	}
+	for _, item := range summary.Errors {
+		response.Errors = append(response.Errors, &ledgerv1.ImportTransactionCSVError{Line: int64(item.Index), Error: item.Error})
+	}
+	return response, nil
+}
+
+func (s *Server) ExportTransactionsCSV(_ *emptypb.Empty, stream ledgerv1.LedgerService_ExportTransactionsCSVServer) error {
+	ctx := stream.Context()
+	owner, err := s.owner(ctx)
+	if err != nil {
+		return err
+	}
+	return rpcError(s.service.ExportTransactionsCSV(ctx, owner, csvStreamWriter{stream: stream}))
+}
+
+type csvStreamWriter struct {
+	stream ledgerv1.LedgerService_ExportTransactionsCSVServer
+}
+
+func (w csvStreamWriter) Write(data []byte) (int, error) {
+	if err := w.stream.Context().Err(); err != nil {
+		return 0, err
+	}
+	if err := w.stream.Send(&ledgerv1.ExportTransactionsCSVResponse{Content: bytes.Clone(data)}); err != nil {
+		if ctxErr := w.stream.Context().Err(); ctxErr != nil {
+			return 0, ctxErr
+		}
+		return 0, err
+	}
+	return len(data), nil
+}
+
 func transactionFromRequest(req *ledgerv1.CreateTransactionRequest) domain.Transaction {
 	return domain.Transaction{
 		Amount:      domain.Money(req.GetAmountMinor()),
@@ -170,8 +217,12 @@ func budgetMessage(budget domain.Budget) *ledgerv1.Budget {
 func rpcError(err error) error {
 	var validationErr *service.ValidationError
 	switch {
+	case err == nil:
+		return nil
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		return status.FromContextError(err).Err()
+	case errors.Is(err, service.ErrCSVLimitExceeded):
+		return status.Error(codes.ResourceExhausted, err.Error())
 	case errors.As(err, &validationErr):
 		return status.Error(codes.InvalidArgument, err.Error())
 	case errors.Is(err, domain.ErrBudgetExceeded):

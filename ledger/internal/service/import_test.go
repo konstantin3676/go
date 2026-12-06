@@ -90,6 +90,25 @@ func TestImportStopsAfterCancellationOrWriteFailure(t *testing.T) {
 	}
 }
 
+func TestCSVImportKeepsConfirmedRowsOnCancellation(t *testing.T) {
+	store := memory.NewStore()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	svc := service.New(importRepository{Repository: store, add: func(ctx context.Context, owner string, tx domain.Transaction) (domain.Transaction, error) {
+		saved, err := store.AddTransaction(ctx, owner, tx)
+		cancel()
+		return saved, err
+	}})
+	content := []byte("amount,category,description,date\n1,food,,2025-09-10\n2,food,,2025-09-10\n")
+	summary, err := svc.ImportTransactionsCSV(ctx, owner, content)
+	if !errors.Is(err, context.Canceled) || summary.Accepted != 1 || summary.Rejected != 0 {
+		t.Fatalf("CSV import = %+v, %v", summary, err)
+	}
+	if saved, err := svc.ListTransactions(t.Context(), owner); err != nil || len(saved) != 1 || saved[0].Amount != 100 {
+		t.Fatalf("saved = %+v, %v", saved, err)
+	}
+}
+
 func TestImportUsesMultipleWorkers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		entered := make(chan string, 2)

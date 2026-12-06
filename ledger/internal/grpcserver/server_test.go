@@ -82,6 +82,7 @@ func TestRPCError(t *testing.T) {
 		msg  string
 	}{
 		{&service.ValidationError{Err: errors.New("invalid amount")}, codes.InvalidArgument, "invalid amount"},
+		{service.ErrCSVLimitExceeded, codes.ResourceExhausted, service.ErrCSVLimitExceeded.Error()},
 		{fmt.Errorf("%w for category food", domain.ErrBudgetExceeded), codes.FailedPrecondition, "budget exceeded"},
 		{errors.New("query failed"), codes.Internal, "internal server error"},
 		{fmt.Errorf("report: %w", context.DeadlineExceeded), codes.DeadlineExceeded, "report: context deadline exceeded"},

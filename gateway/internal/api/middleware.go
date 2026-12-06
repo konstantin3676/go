@@ -36,6 +36,11 @@ func TimeoutMiddleware(timeout time.Duration, next http.Handler) http.Handler {
 			writeError(w, http.StatusGatewayTimeout, timeoutMessage)
 			return
 		}
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && r.URL.Path == csvExportPath {
+			// The export handler stages the entire RPC before committing its response.
+			next.ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
 		response := &bufferedResponse{header: make(http.Header)}
 		next.ServeHTTP(response, r.WithContext(ctx))
 		if ctx.Err() != nil {

@@ -10,6 +10,8 @@ function onOpen() {
     .addItem('Отправить расход', 'sendCashCraftExpense')
     .addItem('Отправить бюджет', 'sendCashCraftBudget')
     .addItem('Обновить отчёт', 'refreshCashCraftReport')
+    .addItem('Импортировать CSV', 'showCashCraftCsvImport')
+    .addItem('Экспортировать CSV', 'showCashCraftCsvExport')
     .addSeparator()
     .addItem('Отключиться', 'disconnectCashCraft')
     .addToUi();
@@ -39,6 +41,12 @@ function setupCashCraftTemplate() {
       report.getRange('A6:D6').setValues([REPORT_HEADERS]).setFontWeight('bold');
       report.getRange('D7:D').setNumberFormat('0%');
     }
+
+    const csvImport = book.getSheetByName(CSV_IMPORT_SHEET) || book.insertSheet(CSV_IMPORT_SHEET);
+    if (csvImport.getLastRow() === 0) {
+      csvImport.getRange('A1:A2').setValues([['Принято'], ['Отклонено']]);
+      csvImport.getRange('A3:B3').setValues([CSV_IMPORT_HEADERS]).setFontWeight('bold');
+    }
     SpreadsheetApp.flush();
   });
 }
@@ -58,6 +66,16 @@ function sendCashCraftBudget() {
 
 function refreshCashCraftReport() {
   runCashCraftAction_(updateCashCraftReport_);
+}
+
+function showCashCraftCsvImport() {
+  const dialog = HtmlService.createHtmlOutputFromFile('ImportCsv').setWidth(480).setHeight(360);
+  SpreadsheetApp.getUi().showModalDialog(dialog, 'Импорт CSV');
+}
+
+function showCashCraftCsvExport() {
+  const dialog = HtmlService.createHtmlOutputFromFile('ExportCsv').setWidth(440).setHeight(180);
+  SpreadsheetApp.getUi().showModalDialog(dialog, 'Экспорт CSV');
 }
 
 function disconnectCashCraft() {

@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { font: 14px Arial, sans-serif; margin: 16px; overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <p id="status" role="status">Подготовка CSV…</p>
+  <a id="download" download="transactions.csv" hidden>Скачать CSV</a>
+  <a id="instructions" href="https://github.com/konstantin3676/go/blob/main/google-sheets/README.md#выгрузка-через-http-api"
+     target="_blank" rel="noopener noreferrer" hidden>Инструкция выгрузки через API</a>
+  <script>
+    const feedback = document.getElementById('status');
+    const download = document.getElementById('download');
+    let url;
+
+    window.addEventListener('pagehide', () => {
+      if (url) URL.revokeObjectURL(url);
+    });
+
+    google.script.run
+      .withSuccessHandler(result => {
+        if (!result.ok) {
+          feedback.textContent = result.message;
+          if (result.tooLarge) document.getElementById('instructions').hidden = false;
+          return;
+        }
+        try {
+          const bytes = Uint8Array.from(atob(result.base64), character => character.charCodeAt(0));
+          url = URL.createObjectURL(new Blob([bytes], {type: 'text/csv; charset=utf-8'}));
+          download.href = url;
+          download.hidden = false;
+          feedback.textContent = 'Файл готов.';
+        } catch (_) {
+          feedback.textContent = 'Не удалось подготовить CSV для скачивания.';
+        }
+      })
+      .withFailureHandler(() => { feedback.textContent = 'Не удалось связаться с Apps Script.'; })
+      .exportCashCraftCsv();
+  </script>
+</body>
+</html>

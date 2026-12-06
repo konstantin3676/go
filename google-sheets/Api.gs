@@ -94,15 +94,20 @@ function fetchCashCraft_(origin, path, options, token, onUnauthorized) {
     followRedirects: false,
     muteHttpExceptions: true,
     validateHttpsCertificates: true,
-    headers: {Accept: 'application/json'},
+    headers: {Accept: options.accept || 'application/json'},
   };
   if (token) request.headers.Authorization = 'Bearer ' + token;
   if (options.json !== undefined) {
     request.contentType = 'application/json';
     request.payload = JSON.stringify(options.json);
   }
+  if (options.bytes !== undefined) {
+    request.contentType = 'text/csv; charset=utf-8';
+    request.payload = options.bytes;
+  }
 
-  const unconfirmed = 'Не удалось подтвердить сохранение. Проверьте данные через API перед повторной отправкой.';
+  const unconfirmed = options.unconfirmed ||
+    'Не удалось подтвердить сохранение. Проверьте данные через API перед повторной отправкой.';
   let response;
   try {
     response = UrlFetchApp.fetch(origin + path, request);
@@ -120,6 +125,7 @@ function fetchCashCraft_(origin, path, options, token, onUnauthorized) {
     throw new CashCraftError('Gateway вернул перенаправление. Проверьте HTTPS-адрес.');
   }
   if (options.write && (status >= 500 || status === 408)) throw new CashCraftError(unconfirmed);
+  if (status === options.expectedStatus && options.accept === 'text/csv') return response;
 
   let body;
   try {

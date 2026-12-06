@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { font: 14px Arial, sans-serif; margin: 16px; overflow-wrap: anywhere; }
+    input { display: block; margin: 8px 0 12px; }
+  </style>
+</head>
+<body>
+  <form id="upload">
+    <label>CSV-файл (до 1 МиБ)
+      <input id="file" name="file" type="file" accept=".csv,text/csv" required>
+    </label>
+    <button id="submit" type="submit">Импортировать</button>
+  </form>
+  <p id="status" role="status"></p>
+  <ul id="errors"></ul>
+  <script>
+    const form = document.getElementById('upload');
+    const file = document.getElementById('file');
+    const submit = document.getElementById('submit');
+    const feedback = document.getElementById('status');
+    const errors = document.getElementById('errors');
+
+    function showResult(result) {
+      submit.disabled = false;
+      if (!result.ok) {
+        feedback.textContent = result.message;
+        return;
+      }
+      form.reset();
+      const counts = `Принято: ${result.accepted}. Отклонено: ${result.rejected}.`;
+      feedback.textContent = result.message ? result.message + ' ' + counts :
+        counts + ' Подробности на листе «Импорт CSV».';
+      for (const row of result.errors || []) {
+        const item = document.createElement('li');
+        item.textContent = `Строка ${row.line}: ${row.error}`;
+        errors.appendChild(item);
+      }
+    }
+
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      if (submit.disabled) return;
+      errors.replaceChildren();
+      const selected = file.files[0];
+      if (!selected) {
+        feedback.textContent = 'Выберите один CSV-файл.';
+        return;
+      }
+      if (selected.size > 1024 * 1024) {
+        feedback.textContent = 'Размер CSV-файла превышает 1 МиБ.';
+        return;
+      }
+      submit.disabled = true;
+      feedback.textContent = 'Импорт CSV…';
+      google.script.run
+        .withSuccessHandler(showResult)
+        .withFailureHandler(() => showResult({
+          ok: false,
+          message: 'Не удалось подтвердить результат импорта. Часть строк могла сохраниться. ' +
+            'Перед повторной отправкой проверьте список расходов через API.',
+        }))
+        .importCashCraftCsv(form);
+    });
+  </script>
+</body>
+</html>

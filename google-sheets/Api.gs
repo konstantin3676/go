@@ -1,0 +1,138 @@
+const CASHCRAFT_SESSION_KEY = 'cashcraft.session';
+
+class CashCraftError extends Error {}
+
+function cashCraftErrorMessage_(error, fallback) {
+  return error instanceof CashCraftError ? error.message : fallback;
+}
+
+function connectCashCraft(address, username, password) {
+  try {
+    const origin = cashCraftOrigin_(address);
+    const attempt = Utilities.getUuid();
+    const properties = PropertiesService.getUserProperties();
+    withCashCraftLock_(LockService.getUserLock(), () => {
+      properties.setProperty(CASHCRAFT_SESSION_KEY, JSON.stringify({attempt}));
+    });
+
+    let session;
+    try {
+      if (typeof username !== 'string' || !username.trim() || typeof password !== 'string' || !password) {
+        throw new CashCraftError('Введите логин и пароль.');
+      }
+
+      const login = fetchCashCraft_(origin, '/api/auth/login', {
+        method: 'post', json: {username: username.trim(), password}, expectedStatus: 200,
+      });
+      if (!login || login.token_type !== 'Bearer' || typeof login.access_token !== 'string' ||
+          !/^[\w-]+\.[\w-]+\.[\w-]+$/.test(login.access_token) || login.access_token.trim() !== login.access_token) {
+        throw new CashCraftError('API вернул некорректный ответ при входе.');
+      }
+      session = {origin, token: login.access_token};
+    } finally {
+      withCashCraftLock_(LockService.getUserLock(), () => {
+        const current = readCashCraftSession_(properties);
+        if (!current || current.attempt !== attempt) {
+          throw new CashCraftError('Попытка входа отменена.');
+        }
+        if (session) properties.setProperty(CASHCRAFT_SESSION_KEY, JSON.stringify(session));
+        else properties.deleteProperty(CASHCRAFT_SESSION_KEY);
+      });
+    }
+    return {ok: true};
+  } catch (error) {
+    return {ok: false, message: cashCraftErrorMessage_(error, 'Не удалось подключиться к CashCraft.')};
+  }
+}
+
+function cashCraftOrigin_(address) {
+  const url = typeof address === 'string' ? address.trim().toLowerCase() : '';
+  const match = url.match(/^https:\/\/([a-z0-9.-]+)(?::([0-9]{1,5}))?\/?$/);
+  if (match) {
+    const [, host, portText] = match;
+    const labels = host.split('.');
+    const validHost = host.length <= 253 && labels.length > 1 && /[a-z]/.test(labels[labels.length - 1]) &&
+      labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
+    const port = portText === undefined ? 443 : Number(portText);
+    if (validHost && port > 0 && port <= 65535) {
+      return 'https://' + host + (port === 443 ? '' : ':' + port);
+    }
+  }
+  throw new CashCraftError('Введите HTTPS-адрес Gateway с DNS-именем без пути, например https://api.example.com.');
+}
+
+function readCashCraftSession_(properties) {
+  const saved = properties.getProperty(CASHCRAFT_SESSION_KEY);
+  return saved ? JSON.parse(saved) : null;
+}
+
+function clearCashCraftSession_() {
+  withCashCraftLock_(LockService.getUserLock(), () => {
+    PropertiesService.getUserProperties().deleteProperty(CASHCRAFT_SESSION_KEY);
+  });
+}
+
+function cashCraftRequest_(path, options) {
+  const properties = PropertiesService.getUserProperties();
+  const session = readCashCraftSession_(properties);
+  if (!session || !session.token) throw new CashCraftError('Выберите CashCraft → Подключиться.');
+
+  return fetchCashCraft_(session.origin, path, options, session.token, () => {
+    withCashCraftLock_(LockService.getUserLock(), () => {
+      const current = readCashCraftSession_(properties);
+      // A late 401 from an old request must not clear a newer login.
+      if (current && current.origin === session.origin && current.token === session.token) {
+        properties.deleteProperty(CASHCRAFT_SESSION_KEY);
+      }
+    });
+  });
+}
+
+function fetchCashCraft_(origin, path, options, token, onUnauthorized) {
+  const request = {
+    method: options.method,
+    followRedirects: false,
+    muteHttpExceptions: true,
+    validateHttpsCertificates: true,
+    headers: {Accept: 'application/json'},
+  };
+  if (token) request.headers.Authorization = 'Bearer ' + token;
+  if (options.json !== undefined) {
+    request.contentType = 'application/json';
+    request.payload = JSON.stringify(options.json);
+  }
+
+  const unconfirmed = 'Не удалось подтвердить сохранение. Проверьте данные через API перед повторной отправкой.';
+  let response;
+  try {
+    response = UrlFetchApp.fetch(origin + path, request);
+  } catch (_) {
+    throw new CashCraftError(options.write ? unconfirmed : 'Не удалось связаться с API.');
+  }
+
+  const status = response.getResponseCode();
+  if (status === 401) {
+    if (!onUnauthorized) throw new CashCraftError('Неверный логин или пароль.');
+    onUnauthorized();
+    throw new CashCraftError('Сессия недействительна или истекла. Подключитесь снова.');
+  }
+  if (status >= 300 && status < 400) {
+    throw new CashCraftError('Gateway вернул перенаправление. Проверьте HTTPS-адрес.');
+  }
+  if (options.write && (status >= 500 || status === 408)) throw new CashCraftError(unconfirmed);
+
+  let body;
+  try {
+    body = JSON.parse(response.getContentText('UTF-8'));
+  } catch (_) {
+    if (status === options.expectedStatus) {
+      throw new CashCraftError(options.write ? unconfirmed : 'API вернул некорректный JSON.');
+    }
+  }
+  if (status !== options.expectedStatus) {
+    if (options.write && status >= 200 && status < 300) throw new CashCraftError(unconfirmed);
+    const reason = token && body && typeof body.error === 'string' && body.error.trim();
+    throw new CashCraftError(reason || 'API вернул HTTP ' + status + '.');
+  }
+  return body;
+}

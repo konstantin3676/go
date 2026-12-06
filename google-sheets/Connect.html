@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { font: 14px Arial, sans-serif; margin: 16px; }
+    label { display: block; margin-bottom: 12px; }
+    input { box-sizing: border-box; display: block; margin-top: 4px; width: 100%; }
+    #status { overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <form id="connection" method="post">
+    <label>HTTPS-адрес Gateway
+      <input id="address" type="url" placeholder="https://api.example.com" required>
+    </label>
+    <label>Логин
+      <input id="username" type="text" autocomplete="username" required>
+    </label>
+    <label>Пароль
+      <input id="password" type="password" autocomplete="current-password" required>
+    </label>
+    <button id="submit" type="submit">Подключиться</button>
+    <p id="status" role="status"></p>
+  </form>
+  <script>
+    const form = document.getElementById('connection');
+    const submit = document.getElementById('submit');
+    const feedback = document.getElementById('status');
+    const password = document.getElementById('password');
+
+    function showFailure(message) {
+      feedback.textContent = message;
+      submit.disabled = false;
+      password.focus();
+    }
+
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      if (submit.disabled) return;
+      submit.disabled = true;
+      feedback.textContent = 'Подключение…';
+      const secret = password.value;
+      password.value = '';
+      google.script.run
+        .withSuccessHandler(result => {
+          if (result.ok) google.script.host.close();
+          else showFailure(result.message);
+        })
+        .withFailureHandler(() => showFailure('Не удалось связаться с Apps Script.'))
+        .connectCashCraft(document.getElementById('address').value, document.getElementById('username').value, secret);
+    });
+  </script>
+</body>
+</html>

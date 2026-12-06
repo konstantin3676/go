@@ -1,0 +1,93 @@
+const EXPENSE_SHEET = 'Расходы';
+const BUDGET_SHEET = 'Бюджеты';
+const REPORT_SHEET = 'Отчёт';
+const EXPENSE_HEADERS = ['Сумма', 'Категория', 'Описание', 'Дата', 'Статус', 'ID'];
+const BUDGET_HEADERS = ['Категория', 'Лимит', 'Статус'];
+
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu('CashCraft')
+    .addItem('Подключиться', 'showCashCraftConnection')
+    .addItem('Отправить расход', 'sendCashCraftExpense')
+    .addItem('Отправить бюджет', 'sendCashCraftBudget')
+    .addItem('Обновить отчёт', 'refreshCashCraftReport')
+    .addSeparator()
+    .addItem('Отключиться', 'disconnectCashCraft')
+    .addToUi();
+}
+
+function setupCashCraftTemplate() {
+  const book = SpreadsheetApp.getActiveSpreadsheet();
+  withCashCraftLock_(LockService.getDocumentLock(), () => {
+    for (const [name, headers] of [[EXPENSE_SHEET, EXPENSE_HEADERS], [BUDGET_SHEET, BUDGET_HEADERS]]) {
+      const sheet = book.getSheetByName(name) || book.insertSheet(name);
+      if (sheet.getLastRow() !== 0) continue;
+      sheet.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold');
+      sheet.setFrozenRows(1);
+      if (name === EXPENSE_SHEET) {
+        sheet.getRange('B2:C').setNumberFormat('@');
+        sheet.getRange('D2:D').setNumberFormat('yyyy-mm-dd');
+      } else {
+        sheet.getRange('A2:A').setNumberFormat('@');
+      }
+    }
+
+    const report = book.getSheetByName(REPORT_SHEET) || book.insertSheet(REPORT_SHEET);
+    if (report.getLastRow() === 0) {
+      report.getRange('A1:A2').setValues([['С'], ['По']]);
+      report.getRange('B1:B2').setNumberFormat('yyyy-mm-dd');
+      report.getRange('A5').setValue('Общий итог');
+      report.getRange('A6:D6').setValues([REPORT_HEADERS]).setFontWeight('bold');
+      report.getRange('D7:D').setNumberFormat('0%');
+    }
+    SpreadsheetApp.flush();
+  });
+}
+
+function showCashCraftConnection() {
+  const dialog = HtmlService.createHtmlOutputFromFile('Connect').setWidth(440).setHeight(310);
+  SpreadsheetApp.getUi().showModalDialog(dialog, 'Подключение к CashCraft');
+}
+
+function sendCashCraftExpense() {
+  runCashCraftAction_(() => sendCashCraftRow_(EXPENSE_SHEET, EXPENSE_HEADERS, expenseInput_, '/api/transactions'));
+}
+
+function sendCashCraftBudget() {
+  runCashCraftAction_(() => sendCashCraftRow_(BUDGET_SHEET, BUDGET_HEADERS, budgetInput_, '/api/budgets'));
+}
+
+function refreshCashCraftReport() {
+  runCashCraftAction_(updateCashCraftReport_);
+}
+
+function disconnectCashCraft() {
+  runCashCraftAction_(() => {
+    clearCashCraftSession_();
+    SpreadsheetApp.getActiveSpreadsheet().toast('Сессия завершена.', 'CashCraft');
+  });
+}
+
+function runCashCraftAction_(action) {
+  try {
+    action();
+  } catch (error) {
+    SpreadsheetApp.getUi().alert(cashCraftErrorMessage_(error, 'Не удалось выполнить действие в таблице.'));
+  }
+}
+
+function withCashCraftLock_(lock, action) {
+  if (!lock.tryLock(1000)) {
+    throw new CashCraftError('Другая операция CashCraft ещё выполняется.');
+  }
+  try {
+    return action();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function writeCashCraftRaw_(book, sheet, cells, values) {
+  const sheetName = sheet.getName().replace(/'/g, "''");
+  const range = "'" + sheetName + "'!" + cells;
+  Sheets.Spreadsheets.Values.update({values}, book.getId(), range, {valueInputOption: 'RAW'});
+}

@@ -1,5 +1,7 @@
-PROTO_FILE := ledger/v1/ledger.proto
+LEDGER_PROTO_FILE := ledger/v1/ledger.proto
+AUTH_PROTO_FILE := auth/v1/auth.proto
 GATEWAY_PROTO_PACKAGE := gateway/ledger/v1;ledgerv1
+GATEWAY_AUTH_PROTO_PACKAGE := gateway/auth/v1;authv1
 LEDGER_GO ?= go
 
 .DEFAULT_GOAL := build
@@ -21,10 +23,27 @@ check-ledger-go:
 		*) printf 'Ledger requires Go 1.25.x; found %s. Set LEDGER_GO to a Go 1.25 executable.\n' "$$version" >&2; exit 1 ;; \
 	esac
 
+migrate-up: migration_order := ledger auth
+migrate-down: migration_order := auth ledger
 migrate-up migrate-down:
-	@if [ -z "$$DATABASE_URL" ] && [ -f .env ]; then . ./.env; fi; \
-		: "$${DATABASE_URL:?Set DATABASE_URL in .env or in the environment}"; \
-		PATH="$$PATH:$$(go env GOPATH)/bin" goose -dir ./ledger/migrations postgres "$$DATABASE_URL" $(patsubst migrate-%,%,$@)
+	@set -e; \
+	ledger_dsn=$${LEDGER_MIGRATION_DATABASE_URL:-$$DATABASE_URL}; \
+	auth_dsn=$${AUTH_MIGRATION_DATABASE_URL:-$$DATABASE_URL}; \
+	if [ -z "$$ledger_dsn" ] || [ -z "$$auth_dsn" ]; then \
+		if [ -f .env ]; then . ./.env; fi; \
+		ledger_dsn=$${ledger_dsn:-$${LEDGER_MIGRATION_DATABASE_URL:-$$DATABASE_URL}}; \
+		auth_dsn=$${auth_dsn:-$${AUTH_MIGRATION_DATABASE_URL:-$$DATABASE_URL}}; \
+	fi; \
+	: "$${ledger_dsn:?Set LEDGER_MIGRATION_DATABASE_URL or DATABASE_URL}"; \
+	: "$${auth_dsn:?Set AUTH_MIGRATION_DATABASE_URL or DATABASE_URL}"; \
+	export PATH="$$PATH:$$(go env GOPATH)/bin"; \
+	for service in $(migration_order); do \
+		case "$$service" in \
+			ledger) dsn=$$ledger_dsn; journal=goose_db_version ;; \
+			auth) dsn=$$auth_dsn; journal=goose_db_version_auth ;; \
+		esac; \
+		goose -dir "./$$service/migrations" -table "$$journal" postgres "$$dsn" $(patsubst migrate-%,%,$@); \
+	done
 
 compose-up:
 	docker compose up -d --build --wait
@@ -39,8 +58,16 @@ proto:
 	PATH="$$PATH:$$(go env GOPATH)/bin" protoc -I ./proto \
 		--go_out=./ledger --go_opt=paths=source_relative \
 		--go-grpc_out=./ledger --go-grpc_opt=paths=source_relative \
-		proto/$(PROTO_FILE)
+		proto/$(LEDGER_PROTO_FILE)
 	PATH="$$PATH:$$(go env GOPATH)/bin" protoc -I ./proto \
-		--go_out=./gateway --go_opt=paths=source_relative --go_opt='M$(PROTO_FILE)=$(GATEWAY_PROTO_PACKAGE)' \
-		--go-grpc_out=./gateway --go-grpc_opt=paths=source_relative --go-grpc_opt='M$(PROTO_FILE)=$(GATEWAY_PROTO_PACKAGE)' \
-		proto/$(PROTO_FILE)
+		--go_out=./auth --go_opt=paths=source_relative \
+		--go-grpc_out=./auth --go-grpc_opt=paths=source_relative \
+		proto/$(AUTH_PROTO_FILE)
+	PATH="$$PATH:$$(go env GOPATH)/bin" protoc -I ./proto \
+		--go_out=./gateway --go_opt=paths=source_relative \
+		--go_opt='M$(LEDGER_PROTO_FILE)=$(GATEWAY_PROTO_PACKAGE)' \
+		--go_opt='M$(AUTH_PROTO_FILE)=$(GATEWAY_AUTH_PROTO_PACKAGE)' \
+		--go-grpc_out=./gateway --go-grpc_opt=paths=source_relative \
+		--go-grpc_opt='M$(LEDGER_PROTO_FILE)=$(GATEWAY_PROTO_PACKAGE)' \
+		--go-grpc_opt='M$(AUTH_PROTO_FILE)=$(GATEWAY_AUTH_PROTO_PACKAGE)' \
+		proto/$(LEDGER_PROTO_FILE) proto/$(AUTH_PROTO_FILE)

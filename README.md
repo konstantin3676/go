@@ -81,7 +81,10 @@ curl -fsS http://localhost:8080/api/transactions
 затем `docker compose up -d --build --wait gateway`. В `docker compose logs ledger gateway`
 ищите `Ledger gRPC server listening on :50051` и `Gateway connected to Ledger at ledger:50051`.
 `make logs` показывает поток логов Gateway и PostgreSQL. `make compose-down` останавливает
-стенд и сохраняет том PostgreSQL; `make migrate-down` откатывает последнюю миграцию.
+стенд и сохраняет том PostgreSQL. `make migrate-up` применяет миграции Ledger, затем Auth;
+`make migrate-down` откатывает по одной миграции в обратном порядке: Auth, затем Ledger.
+У каждого набора отдельный журнал Goose: `goose_db_version` для Ledger и
+`goose_db_version_auth` для Auth.
 Для публикации на Linux VM используйте [чек-лист](gateway/README_DEPLOY.md).
 
 ### Переменные окружения
@@ -99,7 +102,10 @@ curl -fsS http://localhost:8080/api/transactions
 | `REDIS_ADDR`, `REDIS_DB`, `REDIS_PASSWORD` | Необязательные настройки кеша Ledger. Индекс БД — `0`, пароль по умолчанию пуст.                                                                   |
 
 Compose читает `.env`; непустые экспортированные значения имеют приоритет.
-`make migrate-up/down` берут `DATABASE_URL` из окружения или из `.env` в синтаксисе
+Для обоих наборов миграций можно использовать один `DATABASE_URL` или задать отдельные
+`LEDGER_MIGRATION_DATABASE_URL` и `AUTH_MIGRATION_DATABASE_URL`. Для каждого набора
+`make migrate-up` и `make migrate-down` сначала ищут его отдельный DSN в окружении,
+затем общий DSN в окружении и только потом те же переменные в `.env` в синтаксисе
 shell-присваиваний. У PostgreSQL в Compose — пользователь `postgres`, пароль `postgres`
 и БД `cashapp`. Эти настройки применяются при инициализации пустого тома.
 Чтобы включить Redis в Compose, задайте в `.env` `COMPOSE_PROFILES=cache` и
@@ -115,9 +121,9 @@ go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
 make proto
 ```
 
-`make proto` дважды вызывает `protoc` с `paths=source_relative`, чтобы обновить
-локальные пакеты `gateway/ledger/v1` и `ledger/ledger/v1`. Сгенерированные файлы
-хранятся в Git; для обычной сборки `protoc` не требуется.
+`make proto` обновляет локальные пакеты Ledger (`gateway/ledger/v1`, `ledger/ledger/v1`)
+и Auth (`gateway/auth/v1`, `auth/auth/v1`). Сгенерированные файлы хранятся в Git;
+для обычной сборки `protoc` не требуется.
 
 ### Быстрая проверка API
 

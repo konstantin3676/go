@@ -18,6 +18,7 @@ import (
 	ledgerv1 "gateway/ledger/v1"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
@@ -50,8 +51,12 @@ func run(ctx context.Context) error {
 	if ledgerAddr == "" {
 		ledgerAddr = "localhost:50051"
 	}
+	ledgerTransport, err := grpcTransport("ledger")
+	if err != nil {
+		return fmt.Errorf("configure Ledger client transport: %w", err)
+	}
 	conn, err := grpc.NewClient(ledgerAddr,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithTransportCredentials(ledgerTransport),
 		// Accept list and import responses up to the default gRPC send limit.
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(math.MaxInt32)),
 	)
@@ -63,7 +68,11 @@ func run(ctx context.Context) error {
 	if authAddr == "" {
 		authAddr = "localhost:50052"
 	}
-	authConn, err := grpc.NewClient(authAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	authTransport, err := grpcTransport("auth")
+	if err != nil {
+		return fmt.Errorf("configure Auth client transport: %w", err)
+	}
+	authConn, err := grpc.NewClient(authAddr, grpc.WithTransportCredentials(authTransport))
 	if err != nil {
 		return fmt.Errorf("initialize Auth client: %w", err)
 	}
@@ -98,6 +107,21 @@ func run(ctx context.Context) error {
 			return fmt.Errorf("shutdown HTTP: %w", err)
 		}
 		return nil
+	}
+}
+
+func grpcTransport(serverName string) (credentials.TransportCredentials, error) {
+	switch os.Getenv("GRPC_TLS_MODE") {
+	case "", "plaintext":
+		return insecure.NewCredentials(), nil
+	case "tls":
+		transport, err := credentials.NewClientTLSFromFile(os.Getenv("GRPC_TLS_CA_FILE"), serverName)
+		if err != nil {
+			return nil, fmt.Errorf("load GRPC_TLS_CA_FILE: %w", err)
+		}
+		return transport, nil
+	default:
+		return nil, errors.New("GRPC_TLS_MODE must be plaintext or tls")
 	}
 }
 

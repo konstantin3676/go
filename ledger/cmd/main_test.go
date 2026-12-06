@@ -13,6 +13,7 @@ import (
 )
 
 func TestRunStopsOnInitializationError(t *testing.T) {
+	t.Setenv("GRPC_TLS_MODE", "")
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
@@ -29,8 +30,22 @@ func TestRunStopsOnInitializationError(t *testing.T) {
 }
 
 func TestRunRejectsMissingPublicKey(t *testing.T) {
+	t.Setenv("GRPC_TLS_MODE", "")
 	t.Setenv("JWT_PUBLIC_KEY_B64", "")
 	if err := run(t.Context()); err == nil || !strings.Contains(err.Error(), "JWT_PUBLIC_KEY_B64") {
 		t.Fatalf("run() error = %v, want JWT configuration error", err)
+	}
+}
+
+func TestLedgerTLSRejectsMissingFiles(t *testing.T) {
+	t.Setenv("GRPC_TLS_MODE", "tls")
+	t.Setenv("GRPC_TLS_CERT_FILE", "")
+	t.Setenv("GRPC_TLS_KEY_FILE", "")
+	t.Setenv("GRPC_TLS_CA_FILE", "")
+	if _, err := serverTransport(); err == nil {
+		t.Fatal("serverTransport() accepted missing certificate and key")
+	}
+	if err := checkHealth(t.Context()); err == nil || !strings.Contains(err.Error(), "GRPC_TLS_CA_FILE") {
+		t.Fatalf("checkHealth() error = %v, want missing CA error", err)
 	}
 }

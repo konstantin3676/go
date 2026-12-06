@@ -19,6 +19,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
@@ -47,6 +48,10 @@ func main() {
 }
 
 func run(ctx context.Context, address string) error {
+	transport, err := serverTransport()
+	if err != nil {
+		return err
+	}
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
 		return errors.New("DATABASE_URL is required")
@@ -77,7 +82,7 @@ func run(ctx context.Context, address string) error {
 	}
 	defer listener.Close()
 
-	server := grpc.NewServer(grpc.MaxRecvMsgSize(2048))
+	server := grpc.NewServer(grpc.Creds(transport), grpc.MaxRecvMsgSize(2048))
 	authv1.RegisterAuthServiceServer(server, grpcserver.New(auth))
 	healthServer := health.NewServer()
 	healthServer.SetServingStatus(authv1.AuthService_ServiceDesc.ServiceName, healthpb.HealthCheckResponse_SERVING)
@@ -108,6 +113,21 @@ func run(ctx context.Context, address string) error {
 	}
 }
 
+func serverTransport() (credentials.TransportCredentials, error) {
+	switch os.Getenv("GRPC_TLS_MODE") {
+	case "", "plaintext":
+		return nil, nil
+	case "tls":
+		transport, err := credentials.NewServerTLSFromFile(os.Getenv("GRPC_TLS_CERT_FILE"), os.Getenv("GRPC_TLS_KEY_FILE"))
+		if err != nil {
+			return nil, fmt.Errorf("load GRPC_TLS_CERT_FILE and GRPC_TLS_KEY_FILE: %w", err)
+		}
+		return transport, nil
+	default:
+		return nil, errors.New("GRPC_TLS_MODE must be plaintext or tls")
+	}
+}
+
 func checkHealth(ctx context.Context, address string) error {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
@@ -119,7 +139,18 @@ func checkHealth(ctx context.Context, address string) error {
 	case "::":
 		host = "::1"
 	}
-	conn, err := grpc.NewClient("passthrough:///"+net.JoinHostPort(host, port), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	transport := insecure.NewCredentials()
+	switch os.Getenv("GRPC_TLS_MODE") {
+	case "", "plaintext":
+	case "tls":
+		transport, err = credentials.NewClientTLSFromFile(os.Getenv("GRPC_TLS_CA_FILE"), "auth")
+		if err != nil {
+			return fmt.Errorf("load GRPC_TLS_CA_FILE: %w", err)
+		}
+	default:
+		return errors.New("GRPC_TLS_MODE must be plaintext or tls")
+	}
+	conn, err := grpc.NewClient("passthrough:///"+net.JoinHostPort(host, port), grpc.WithTransportCredentials(transport))
 	if err != nil {
 		return err
 	}

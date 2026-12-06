@@ -18,6 +18,7 @@ import (
 )
 
 func TestRunStopsOnInitializationError(t *testing.T) {
+	t.Setenv("GRPC_TLS_MODE", "")
 	t.Setenv("REQUEST_TIMEOUT", "")
 	t.Setenv("LEDGER_ADDR", "localhost:50051")
 	t.Setenv("GATEWAY_PORT", "")
@@ -36,6 +37,18 @@ func TestRunStopsOnInitializationError(t *testing.T) {
 	err = run(ctx)
 	if status.Code(err) != codes.Canceled || !strings.HasPrefix(err.Error(), "check Ledger at localhost:50051:") {
 		t.Fatalf("run() error = %v, want Ledger readiness error", err)
+	}
+}
+
+func TestGRPCTransportRejectsInvalidTLSConfiguration(t *testing.T) {
+	for _, mode := range []string{"tls", "invalid"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("GRPC_TLS_MODE", mode)
+			t.Setenv("GRPC_TLS_CA_FILE", "")
+			if _, err := grpcTransport("ledger"); err == nil {
+				t.Fatal("grpcTransport() accepted invalid TLS configuration")
+			}
+		})
 	}
 }
 

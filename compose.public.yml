@@ -1,0 +1,76 @@
+# Compose 2.24.4+ is required for !reset.
+services:
+  db:
+    ports: !reset []
+    environment:
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set the public database admin password}"
+    networks: [data]
+
+  redis:
+    networks: [data]
+
+  auth:
+    environment:
+      DATABASE_URL: "${AUTH_DATABASE_URL:?Set the Auth runtime database URL}"
+      JWT_PRIVATE_KEY_B64: "${JWT_PRIVATE_KEY_B64:?Set the Auth signing key}"
+      GRPC_TLS_MODE: tls
+      GRPC_TLS_CA_FILE: /run/grpc/ca.crt
+      GRPC_TLS_CERT_FILE: /run/grpc/auth.crt
+      GRPC_TLS_KEY_FILE: /run/grpc/auth.key
+    volumes:
+      - "${GRPC_TLS_DIR:?Set the directory of gRPC certificates}/ca.crt:/run/grpc/ca.crt:ro"
+      - "${GRPC_TLS_DIR}/auth.crt:/run/grpc/auth.crt:ro"
+      - "${GRPC_TLS_DIR}/auth.key:/run/grpc/auth.key:ro"
+    networks: [rpc, data]
+
+  ledger:
+    environment:
+      DATABASE_URL: "${LEDGER_DATABASE_URL:?Set the Ledger runtime database URL}"
+      JWT_PUBLIC_KEY_B64: "${JWT_PUBLIC_KEY_B64:?Set the JWT verification key}"
+      GRPC_TLS_MODE: tls
+      GRPC_TLS_CA_FILE: /run/grpc/ca.crt
+      GRPC_TLS_CERT_FILE: /run/grpc/ledger.crt
+      GRPC_TLS_KEY_FILE: /run/grpc/ledger.key
+    volumes:
+      - "${GRPC_TLS_DIR}/ca.crt:/run/grpc/ca.crt:ro"
+      - "${GRPC_TLS_DIR}/ledger.crt:/run/grpc/ledger.crt:ro"
+      - "${GRPC_TLS_DIR}/ledger.key:/run/grpc/ledger.key:ro"
+    networks: [rpc, data]
+
+  gateway:
+    ports: !reset []
+    environment:
+      JWT_PUBLIC_KEY_B64: "${JWT_PUBLIC_KEY_B64:?Set the JWT verification key}"
+      GRPC_TLS_MODE: tls
+      GRPC_TLS_CA_FILE: /run/grpc/ca.crt
+    volumes:
+      - "${GRPC_TLS_DIR}/ca.crt:/run/grpc/ca.crt:ro"
+    networks: [edge, rpc]
+
+  caddy:
+    image: caddy:2-alpine
+    environment:
+      PUBLIC_DOMAIN: "${PUBLIC_DOMAIN:?Set the public Gateway DNS name}"
+      GATEWAY_PORT: "${GATEWAY_PORT:-8080}"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      gateway:
+        condition: service_healthy
+    networks: [edge]
+
+networks:
+  edge:
+  rpc:
+    internal: true
+  data:
+    internal: true
+
+volumes:
+  caddy_data:
+  caddy_config:

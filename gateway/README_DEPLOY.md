@@ -1,106 +1,177 @@
-# Развёртывание CashCraft на Linux VM
+# Публичное развёртывание CashCraft на Linux VM
 
-Чек-лист для одной VM: Ubuntu 24.04 LTS (x86-64; также подходит Ubuntu 22.04 LTS),
-2 vCPU, 2 ГБ RAM, 20 ГБ диска и один публичный IPv4. Нужен SSH-пользователь с
-`sudo` и настроенным ключом. На VM будут работать PostgreSQL, Ledger и Gateway.
+Нужны Linux VM с Docker и Compose **2.24.4+**, Go и Goose (`goose -version`),
+OpenSSL и управляемое DNS-имя, например `api.example.com`. Все команды на VM
+выполняются в Bash из корня репозитория. Инструкция рассчитана на новый том
+PostgreSQL; для существующей БД сначала сделайте резервную копию и согласуйте
+владельцев объектов с ролью миграций.
 
-## 1. Настройте сетевые правила и подключитесь
+## 1. DNS и сетевой экран
 
-В панели провайдера привяжите к VM сетевой экран (security group). Разрешите
-входящий TCP `22` с вашего публичного IP и TCP `8080` с публичного IP машины,
-с которой будете проверять API. Для одного IPv4 указывайте источник как `/32`.
-Остальные входящие порты оставьте закрытыми. Исходящий доступ нужен для установки
-пакетов, скачивания образов и клонирования репозитория.
+- Направьте DNS-запись `A` на публичный IPv4 VM; добавляйте `AAAA`, только если
+  VM доступна по этому IPv6. Дождитесь обновления DNS.
+- Разрешите входящие `80/tcp` и `443/tcp` для Caddy и `22/tcp` с адресов
+  администраторов. Остальные входящие порты оставьте закрытыми. Caddy сам
+  получает и обновляет доверенный сертификат и перенаправляет HTTP на HTTPS.
+- Публичный override снимает публикацию Gateway и PostgreSQL, в том числе на
+  loopback VM. Auth, Ledger и Redis доступны только в сетях Compose. Gateway
+  не входит в сеть PostgreSQL и не получает его учётные данные.
 
-Из портов приложения через публичный IP доступен только HTTP Gateway на `8080`: PostgreSQL на `5432`
-привязан к `127.0.0.1` для Goose, а gRPC Ledger на `50051` слушает внутри сети
-Compose. Учебный HTTP API работает без TLS и аутентификации, поэтому `8080`
-в этом сценарии открыт только проверяющим IP.
+## 2. Ключи и переменные окружения
 
 ```bash
-VM_IP=203.0.113.10  # замените на публичный IPv4 VM
-ssh ubuntu@"$VM_IP" # подставьте своё имя пользователя, если оно отличается
+umask 077
+cp .env.example .env.public
+chmod 600 .env.public
+key_dir=$(mktemp -d)
+
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$key_dir/jwt.key"
+openssl pkey -in "$key_dir/jwt.key" -pubout -out "$key_dir/jwt.pub"
+
+openssl req -new -x509 -newkey rsa:3072 -nodes -days 3650 \
+  -subj '/CN=CashCraft gRPC CA' -addext 'basicConstraints=critical,CA:TRUE' \
+  -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+  -keyout "$key_dir/ca.key" -out "$key_dir/ca.crt"
+sudo install -d -m 0755 /etc/cashcraft/grpc
+sudo install -m 0644 "$key_dir/ca.crt" /etc/cashcraft/grpc/
+for service in auth ledger; do
+  openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$service" \
+    -keyout "$key_dir/$service.key" -out "$key_dir/$service.csr"
+  openssl x509 -req -in "$key_dir/$service.csr" -days 365 -sha256 \
+    -CA "$key_dir/ca.crt" -CAkey "$key_dir/ca.key" \
+    -CAserial "$key_dir/ca.srl" -CAcreateserial \
+    -extfile <(printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\n' "$service") \
+    -out "$key_dir/$service.crt"
+  sudo install -m 0644 "$key_dir/$service.crt" /etc/cashcraft/grpc/
+done
+# Auth работает от UID/GID 65532; Ledger — от root в контейнере.
+sudo install -o 65532 -g 65532 -m 0400 "$key_dir/auth.key" /etc/cashcraft/grpc/
+sudo install -m 0400 "$key_dir/ledger.key" /etc/cashcraft/grpc/
+{
+  printf '\nJWT_PRIVATE_KEY_B64=%s\n' "$(openssl base64 -A -in "$key_dir/jwt.key")"
+  printf 'JWT_PUBLIC_KEY_B64=%s\n' "$(openssl base64 -A -in "$key_dir/jwt.pub")"
+} >> .env.public
 ```
 
-## 2. Установите Docker, Compose, Make, Go и Goose
+Сохраните CA-ключ в защищённом хранилище для перевыпуска сертификатов. Контейнеры
+его не получают. Сохраняйте пару JWT при перезапусках и обновлениях: приватный
+ключ передаётся только Auth через переменную окружения,
+Gateway и Ledger получают публичный. После замены файлов gRPC пересоздайте
+контейнеры Auth, Ledger и Gateway, чтобы они загрузили новые сертификаты.
 
-Команды на VM, в Bash:
+В `.env.public` задайте следующие значения. Вместо каждого `<…>` используйте
+собственное значение. Для паролей удобно брать отдельные значения из
+`openssl rand -hex 32`, тогда их не нужно кодировать для URL.
 
-```bash
-sudo apt-get update
-sudo apt-get install -y ca-certificates curl git make
-sudo install -m 0755 -d /etc/apt/keyrings
-sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
-sudo chmod a+r /etc/apt/keyrings/docker.asc
-. /etc/os-release
-printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu %s stable\n' \
-  "$(dpkg --print-architecture)" "$VERSION_CODENAME" \
-  | sudo tee /etc/apt/sources.list.d/docker.list >/dev/null
-sudo apt-get update
-sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-sudo systemctl enable --now docker
-sudo usermod -aG docker "$USER"
+```dotenv
+PUBLIC_DOMAIN=api.example.com
+GRPC_TLS_DIR=/etc/cashcraft/grpc
+POSTGRES_PASSWORD=<пароль администратора PostgreSQL>
+AUTH_DATABASE_URL='postgres://cashcraft_auth:<пароль Auth>@db:5432/cashapp?sslmode=disable'
+LEDGER_DATABASE_URL='postgres://cashcraft_ledger:<пароль Ledger>@db:5432/cashapp?sslmode=disable'
 ```
 
-Выйдите из SSH (`exit`) и подключитесь снова, чтобы применилось членство в группе
-`docker`. Затем выполните:
+Оставьте порты сервисов из `.env.example`. При необходимости включите Redis,
+раскомментировав `COMPOSE_PROFILES=cache` и `REDIS_ADDR=redis:6379`. Локальный
+`DATABASE_URL` из примера в публичном стеке не используется.
+
+## 3. PostgreSQL, миграции и запуск
+
+Установите статический Linux-бинарник Goose на VM (например,
+`CGO_ENABLED=0 go install github.com/pressly/goose/v3/cmd/goose@v3.29.0`).
+Затем запустите только PostgreSQL и создайте отдельные роли:
 
 ```bash
-docker version
-docker compose version
-
-curl -fsSLO https://go.dev/dl/go1.27.4.linux-amd64.tar.gz
-printf '%s  %s\n' 7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840 \
-  go1.27.4.linux-amd64.tar.gz | sha256sum -c - && \
-  sudo tar -C /usr/local -xzf go1.27.4.linux-amd64.tar.gz
-export PATH="/usr/local/go/bin:$PATH"
-go version
-go install -p 1 github.com/pressly/goose/v3/cmd/goose@v3.29.0
-"$(go env GOPATH)/bin/goose" -version
-```
-
-В следующих SSH-сеансах добавьте `/usr/local/go/bin` в `PATH` перед запуском
-миграций или сохраните этот `export` в `~/.profile`.
-
-## 3. Клонируйте репозиторий, примените миграции и запустите стек
-
-Клонируйте ветку, в которую опубликованы коммиты Homework 12. Пример для `main`:
-
-```bash
-git clone --branch main https://github.com/konstantin3676/go.git cashcraft
-cd cashcraft
-cp .env.example .env
+public() {
+  docker compose --env-file .env.public -f docker-compose.yml -f compose.public.yml "$@"
+}
 docker compose config --quiet
-docker compose up -d --wait db
-make migrate-up
-make compose-up
-docker compose ps
-docker compose logs --tail=30 ledger gateway
+public config --quiet
+public up -d --wait db
+public exec db psql -v ON_ERROR_STOP=1 -U postgres -d cashapp
 ```
 
-Для чистой VM подходят значения `.env.example`: `DATABASE_URL` указывает Goose
-на `127.0.0.1:5432`, `LEDGER_DATABASE_URL` указывает Ledger на `db:5432`,
-`LEDGER_ADDR` по умолчанию — `ledger:50051`, `REQUEST_TIMEOUT=2s`.
-Если изменили `GATEWAY_HOST_PORT`, обновите правило сетевого экрана и URL проверки.
-При успешном запуске в логах есть `Ledger gRPC server listening on :50051` и
-`Gateway connected to Ledger at ledger:50051`.
+В `psql` введите команды ниже. `\password` запрашивает пароль интерактивно;
+для Auth и Ledger используйте те же значения, что в `.env.public`.
 
-## 4. Проверьте работу через публичный IP
+```sql
+CREATE ROLE cashcraft_migrate LOGIN;
+CREATE ROLE cashcraft_auth LOGIN;
+CREATE ROLE cashcraft_ledger LOGIN;
+\password cashcraft_migrate
+\password cashcraft_auth
+\password cashcraft_ledger
+ALTER DATABASE cashapp OWNER TO cashcraft_migrate;
+REVOKE ALL ON DATABASE cashapp FROM PUBLIC;
+GRANT CONNECT ON DATABASE cashapp TO cashcraft_auth, cashcraft_ledger;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO cashcraft_ledger;
+\q
+```
 
-Из терминала **на машине вне VM**, с разрешённого IP:
+Goose запускается в одноразовом контейнере с сетевым пространством PostgreSQL.
+Порт БД остаётся непубличным, учётные данные миграций не получают приложения.
+При запросе введите пароль роли `cashcraft_migrate` (в примере — случайная
+шестнадцатеричная строка):
 
 ```bash
-VM_IP=203.0.113.10  # замените на публичный IPv4 VM
-BASE_URL="http://$VM_IP:8080"
-curl -fsS --max-time 10 "$BASE_URL/ping"; printf '\n'
-curl -fsS --max-time 10 "$BASE_URL/api/transactions"
-curl -fsS --max-time 10 "$BASE_URL/api/reports/summary?from=2025-09-01&to=2025-09-30"
+read -rsp 'Пароль cashcraft_migrate: ' migration_password; printf '\n'
+export GOOSE_DRIVER=postgres
+export GOOSE_DBSTRING="postgres://cashcraft_migrate:${migration_password}@127.0.0.1:5432/cashapp?sslmode=disable"
+unset migration_password
+goose_bin="$(go env GOPATH)/bin/goose"
+db_container=$(public ps -q db)
+run_goose() {
+  docker run --rm --network "container:$db_container" \
+    --env GOOSE_DRIVER --env GOOSE_DBSTRING \
+    --mount "type=bind,src=$goose_bin,dst=/goose,readonly" \
+    --mount "type=bind,src=$PWD/$1/migrations,dst=/migrations,readonly" \
+    --entrypoint /goose postgres:18-alpine -dir /migrations -table "$2" up
+}
+run_goose ledger goose_db_version && run_goose auth goose_db_version_auth
+unset GOOSE_DBSTRING GOOSE_DRIVER
 ```
 
-Ожидаются `pong`, `[]` и `{}` на свежей БД. Два запроса к `/api/*` проверяют
-цепочку Gateway → gRPC Ledger → PostgreSQL. Проверки записи и ошибок описаны
-в [корневом README](../README.md#быстрая-проверка-api).
+Продолжайте после успешных миграций обоих сервисов. Выдайте права только на
+таблицы, нужные каждому приложению, и запустите стек:
 
-На VM из каталога `cashcraft` команда `make logs` показывает логи Gateway и
-PostgreSQL, а `docker compose logs -f ledger` — логи Ledger. Для остановки
-используйте `make compose-down`; том с данными сохранится.
+```bash
+public exec -T db psql -v ON_ERROR_STOP=1 -U postgres -d cashapp <<'SQL'
+GRANT USAGE ON SCHEMA auth TO cashcraft_auth;
+GRANT SELECT, INSERT ON auth.accounts TO cashcraft_auth;
+GRANT SELECT, INSERT, UPDATE ON public.ledger_accounts, public.budgets TO cashcraft_ledger;
+GRANT SELECT, INSERT ON public.expenses TO cashcraft_ledger;
+SQL
+public up -d --build --wait
+public ps
+```
+
+При обновлении сначала снова применяйте миграции, затем обновляйте приложения.
+Для остановки используйте `public down`: тома PostgreSQL и Caddy сохранятся.
+
+## 4. Проверка с внешней машины
+
+Проверьте из другой сети с системным хранилищем доверенных сертификатов. Для
+команд ниже нужны `curl`, `openssl` и `jq`:
+
+```bash
+base=https://api.example.com
+curl -fsS --max-time 10 "$base/ping"                 # pong
+curl -sS -o /dev/null -w '%{http_code}\n' \
+  "$base/api/transactions"                        # 401
+
+username="deploy-check-$(openssl rand -hex 4)"
+password=$(openssl rand -hex 16)
+auth_request() {
+  printf '{"username":"%s","password":"%s"}' "$username" "$password" |
+    curl -fsS --max-time 10 -H 'Content-Type: application/json' \
+      --data-binary @- "$base/api/auth/$1"
+}
+auth_request register | jq -e 'has("id")'
+auth_request login | jq -e '.token_type == "Bearer" and (.access_token | length > 0)'
+unset password
+```
+
+В `public ps` публикации должны быть только у Caddy (`80`, `443`); с внешней
+машины проверьте, что `8080`, `5432`, `50051`, `50052` и `6379` недоступны.
+Для диагностики используйте `public logs --tail=50 caddy gateway auth ledger`.

@@ -51,7 +51,8 @@ func newWithConfig(ctx context.Context, cfg config, openDB func(string, string) 
 		DialerRetries:         1,
 	})
 
-	return service.New(cached.New(repo, client)), sync.OnceValue(func() error {
+	cachedRepo := cached.New(repo, client)
+	return service.NewWithReportCache(cachedRepo, cachedRepo), sync.OnceValue(func() error {
 		return errors.Join(client.Close(), db.Close())
 	}), nil
 }

@@ -115,16 +115,19 @@ func (s *Store) ListBudgets(ctx context.Context, owner string) (domain.Snapshot[
 	return result, ctx.Err()
 }
 
-func (s *Store) Summary(ctx context.Context, owner, from, to string) (domain.Snapshot[domain.ReportSummary], error) {
+func (s *Store) Summary(ctx context.Context, owner, from, to string) (domain.Snapshot[domain.ReportCategoryTotals], error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	result := domain.Snapshot[domain.ReportSummary]{Items: []domain.ReportSummary{}}
+	result := domain.Snapshot[domain.ReportCategoryTotals]{Items: []domain.ReportCategoryTotals{}}
 	a := s.owners[owner]
 	if a == nil {
 		return result, ctx.Err()
 	}
 	result.Revision = a.revision
 	totals := make(map[string]*big.Int)
+	for category := range a.budgets {
+		totals[category] = new(big.Int)
+	}
 	for _, tx := range a.transactions {
 		if tx.Date < from || tx.Date > to {
 			continue
@@ -138,7 +141,12 @@ func (s *Store) Summary(ctx context.Context, owner, from, to string) (domain.Sna
 	}
 	for category, total := range totals {
 		whole, cents := total.QuoRem(total, big.NewInt(100), new(big.Int))
-		result.Items = append(result.Items, domain.ReportSummary{Category: category, AmountDecimal: fmt.Sprintf("%s.%02d", whole, cents.Int64())})
+		row := domain.ReportCategoryTotals{Category: category, SpentDecimal: fmt.Sprintf("%s.%02d", whole, cents.Int64())}
+		if budget, ok := a.budgets[category]; ok {
+			limit := budget.Limit.Decimal()
+			row.BudgetLimitDecimal = &limit
+		}
+		result.Items = append(result.Items, row)
 	}
 	sort.Slice(result.Items, func(i, j int) bool { return result.Items[i].Category < result.Items[j].Category })
 	return result, ctx.Err()

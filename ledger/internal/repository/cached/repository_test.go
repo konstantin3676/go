@@ -8,6 +8,7 @@ import (
 
 	"ledger/internal/domain"
 	"ledger/internal/repository/memory"
+	"ledger/internal/service"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
@@ -70,10 +71,22 @@ func TestBudgetCacheUsesSnapshotRevision(t *testing.T) {
 	}
 }
 
+type reportReader struct {
+	domain.Repository
+	reads int
+}
+
+func (r *reportReader) Summary(ctx context.Context, owner, from, to string) (domain.Snapshot[domain.ReportCategoryTotals], error) {
+	r.reads++
+	return r.Repository.Summary(ctx, owner, from, to)
+}
+
 func TestSummaryCacheUsesOwnerRevisionAndDates(t *testing.T) {
 	server, client := cacheClient(t)
 	ctx := t.Context()
-	repo := New(memory.NewStore(), client)
+	reader := &reportReader{Repository: memory.NewStore()}
+	repo := New(reader, client)
+	svc := service.NewWithReportCache(repo, repo)
 	const date = "2025-09-10"
 	tx := domain.Transaction{Category: "еда", CategoryKey: "еда", Date: date, Amount: 10}
 	for _, id := range []string{owner, otherOwner} {
@@ -82,31 +95,44 @@ func TestSummaryCacheUsesOwnerRevisionAndDates(t *testing.T) {
 		}
 		tx.Amount = 20
 	}
-	check := func(id, from, to, amount string) {
+	check := func(id, from, to, total string, categories int) domain.ReportSummary {
 		t.Helper()
-		got, err := repo.Summary(ctx, id, from, to)
-		want := []domain.ReportSummary{}
-		if amount != "" {
-			want = append(want, domain.ReportSummary{Category: "еда", AmountDecimal: amount})
+		got, err := svc.GetReportSummary(ctx, id, from, to)
+		if err != nil || got.From != from || got.To != to || got.TotalDecimal != total || len(got.Categories) != categories {
+			t.Fatalf("GetReportSummary(%s, %s, %s) = %+v, %v; want %s and %d categories", id, from, to, got, err, total, categories)
 		}
-		if err != nil || !reflect.DeepEqual(got.Items, want) {
-			t.Fatalf("Summary(%s, %s, %s) = %+v, %v; want %+v", id, from, to, got, err, want)
-		}
+		return got
 	}
-	check(owner, date, date, "0.10")
-	check(otherOwner, date, date, "0.20")
-	check(owner, "2025-09-09", "2025-09-09", "")
+	server.Set("ledger:v1:summary:"+owner+":1:"+date+":"+date, `[{"category":"stale","amount_decimal":"99.99"}]`)
+	check(owner, date, date, "0.10", 1)
+	check(otherOwner, date, date, "0.20", 1)
+	check(owner, "2025-09-09", "2025-09-09", "0.00", 0)
 	if _, err := repo.AddTransaction(ctx, owner, tx); err != nil {
 		t.Fatal(err)
 	}
-	check(owner, date, date, "0.30")
-	check(otherOwner, date, date, "0.20")
-	if keys := server.Keys(); len(keys) != 4 {
-		t.Fatalf("summary keys = %v; want four snapshots", keys)
+	check(owner, date, date, "0.30", 1)
+	check(otherOwner, date, date, "0.20", 1)
+	if _, err := svc.SetBudget(ctx, owner, domain.Budget{Category: "еда", Limit: 20}); err != nil {
+		t.Fatal(err)
+	}
+	want := check(owner, date, date, "0.30", 1)
+	if got := want.Categories[0].BudgetUsagePercentDecimal; got == nil || *got != "150.00" {
+		t.Fatalf("budget usage = %v; want 150.00%%", got)
+	}
+	if got := check(owner, date, date, "0.30", 1); !reflect.DeepEqual(got, want) || reader.reads != 5 {
+		t.Fatalf("cache hit = %+v; reads = %d", got, reader.reads)
+	}
+	server.Del("ledger:v1:summary:" + owner + ":1:" + date + ":" + date)
+	if keys := server.Keys(); len(keys) != 5 {
+		t.Fatalf("summary keys = %v; want five snapshots", keys)
 	}
 	for _, key := range server.Keys() {
 		if got := server.TTL(key); got != 30*time.Second {
 			t.Errorf("TTL(%s) = %s; want 30s", key, got)
 		}
+	}
+	server.SetError("ERR unavailable")
+	if got := check(owner, date, date, "0.30", 1); !reflect.DeepEqual(got, want) || reader.reads != 6 {
+		t.Fatalf("fallback = %+v; reads = %d", got, reader.reads)
 	}
 }

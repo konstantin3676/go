@@ -26,6 +26,10 @@ func New(repo domain.Repository, client *redis.Client) *Store {
 
 var _ domain.Repository = (*Store)(nil)
 
+func revisionKey(version, name, owner string, revision int64, suffix string) string {
+	return fmt.Sprintf("ledger:%s:%s:%s:%d%s", version, name, owner, revision, suffix)
+}
+
 func loadSnapshot[T any](ctx context.Context, s *Store, owner, name, suffix string, ttl time.Duration, load func(context.Context) (domain.Snapshot[T], error)) (domain.Snapshot[T], error) {
 	if s.client == nil {
 		return load(ctx)
@@ -34,7 +38,7 @@ func loadSnapshot[T any](ctx context.Context, s *Store, owner, name, suffix stri
 	if err != nil {
 		return domain.Snapshot[T]{}, err
 	}
-	key := func(rev int64) string { return fmt.Sprintf("ledger:v1:%s:%s:%d%s", name, owner, rev, suffix) }
+	key := func(rev int64) string { return revisionKey("v1", name, owner, rev, suffix) }
 	if items, ok := readJSON[[]T](ctx, s.client, key(revision), name); ok && items != nil {
 		return domain.Snapshot[T]{Revision: revision, Items: items}, nil
 	}

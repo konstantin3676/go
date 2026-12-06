@@ -379,13 +379,31 @@ func TestReportSummary(t *testing.T) {
 		if !forwarded(ctx, t) || from != "2025-09-01" || to != "2025-09-30" {
 			t.Fatalf("report arguments = %q, %q; context forwarded = %v", from, to, forwarded(ctx, t))
 		}
-		return &ledgerv1.ReportSummaryResponse{TotalsDecimal: map[string]string{"еда": "12345678901234567890.12", "транспорт": "100"}}, nil
+		limit, zero := "500.00", "0.00"
+		return &ledgerv1.ReportSummaryResponse{
+			From: from, To: to, TotalDecimal: "12345678901234567990.12",
+			Categories: []*ledgerv1.ReportCategory{
+				{Category: "транспорт", SpentDecimal: "100"},
+				{Category: "книги", SpentDecimal: "0.00", BudgetLimitDecimal: &limit, BudgetUsagePercentDecimal: &zero},
+				{Category: "еда", SpentDecimal: "12345678901234567890.12"},
+			},
+		}, nil
 	}}
-	response := performJSONRequest(t, testHandler(t, svc).Routes(), http.MethodGet, "/api/reports/summary?from=2025-09-01&to=2025-09-30", "")
-	if response.Code != http.StatusOK || strings.TrimSpace(response.Body.String()) != `{"еда":12345678901234567890.12,"транспорт":100}` {
-		t.Fatalf("status = %d; body = %s", response.Code, response.Body.String())
+	handler := testHandler(t, svc).Routes()
+	const path = "/api/reports/summary?from=2025-09-01&to=2025-09-30"
+	for format, want := range map[string]string{
+		"": `{"еда":12345678901234567890.12,"транспорт":100}`,
+		"&format=full": `{"from":"2025-09-01","to":"2025-09-30","total":12345678901234567990.12,"categories":[` +
+			`{"category":"еда","spent":12345678901234567890.12,"budget_limit":null,"budget_usage_percent":null},` +
+			`{"category":"книги","spent":0.00,"budget_limit":500.00,"budget_usage_percent":0.00},` +
+			`{"category":"транспорт","spent":100,"budget_limit":null,"budget_usage_percent":null}]}`,
+	} {
+		response := performJSONRequest(t, handler, http.MethodGet, path+format, "")
+		if response.Code != http.StatusOK || strings.TrimSpace(response.Body.String()) != want {
+			t.Fatalf("format %q: status = %d; body = %s", format, response.Code, response.Body.String())
+		}
+		requireJSONContentType(t, response)
 	}
-	requireJSONContentType(t, response)
 }
 
 func TestReportInvalidQueryParametersDoNotCallService(t *testing.T) {
@@ -395,6 +413,8 @@ func TestReportInvalidQueryParametersDoNotCallService(t *testing.T) {
 		"?from=2025-02-29&to=2025-09-30",
 		"?from=2025-09-30&to=2025-09-01",
 		"?from=2025-9-01&to=2025-09-30",
+		"?from=0000-01-01&to=2025-09-30",
+		"?from=2025-09-1&to=2025-09-30",
 	} {
 		t.Run(query, func(t *testing.T) {
 			response := performJSONRequest(t, testHandler(t, &clientStub{}).Routes(), "GET", "/api/reports/summary"+query, "")
@@ -403,18 +423,33 @@ func TestReportInvalidQueryParametersDoNotCallService(t *testing.T) {
 	}
 }
 
+func TestReportRejectsUnknownFormat(t *testing.T) {
+	for _, format := range []string{"csv", ""} {
+		response := performJSONRequest(t, testHandler(t, &clientStub{}).Routes(), http.MethodGet,
+			"/api/reports/summary?from=2025-09-10&to=2025-09-10&format="+format, "")
+		requireErrorResponse(t, response, http.StatusBadRequest, "unknown report format")
+	}
+}
+
 func TestReportEmptyAndSingleDay(t *testing.T) {
 	svc := &clientStub{report: func(_ context.Context, req *ledgerv1.ReportSummaryRequest) (*ledgerv1.ReportSummaryResponse, error) {
 		if req.GetFrom() != req.GetTo() {
 			t.Fatal("single day range not forwarded")
 		}
-		return &ledgerv1.ReportSummaryResponse{}, nil
+		return &ledgerv1.ReportSummaryResponse{From: req.GetFrom(), To: req.GetTo(), TotalDecimal: "0.00"}, nil
 	}}
-	response := performJSONRequest(t, testHandler(t, svc).Routes(), "GET", "/api/reports/summary?from=2025-09-10&to=2025-09-10", "")
-	if response.Code != http.StatusOK || strings.TrimSpace(response.Body.String()) != `{}` {
-		t.Fatalf("empty report = %d %s", response.Code, response.Body.String())
+	handler := testHandler(t, svc).Routes()
+	const path = "/api/reports/summary?from=2025-09-10&to=2025-09-10"
+	for format, want := range map[string]string{
+		"":             `{}`,
+		"&format=full": `{"from":"2025-09-10","to":"2025-09-10","total":0.00,"categories":[]}`,
+	} {
+		response := performJSONRequest(t, handler, http.MethodGet, path+format, "")
+		if response.Code != http.StatusOK || strings.TrimSpace(response.Body.String()) != want {
+			t.Fatalf("format %q: empty report = %d %s", format, response.Code, response.Body.String())
+		}
+		requireJSONContentType(t, response)
 	}
-	requireJSONContentType(t, response)
 }
 
 func TestReportDeadline(t *testing.T) {

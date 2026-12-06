@@ -14,5 +14,5 @@ type Repository interface {
 
 	Revision(ctx context.Context, owner string) (int64, error)
 	ListBudgets(ctx context.Context, owner string) (Snapshot[Budget], error)
-	Summary(ctx context.Context, owner, from, to string) (Snapshot[ReportSummary], error)
+	Summary(ctx context.Context, owner, from, to string) (Snapshot[ReportCategoryTotals], error)
 }

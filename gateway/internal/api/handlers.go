@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"time"
 
 	authv1 "gateway/auth/v1"
@@ -117,16 +118,22 @@ func (h *Handler) HandleListBudgets(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) HandleReportSummary(w http.ResponseWriter, r *http.Request) {
-	from := r.URL.Query().Get("from")
-	to := r.URL.Query().Get("to")
+	query := r.URL.Query()
+	from, to := query.Get("from"), query.Get("to")
 	if from == "" || to == "" {
 		writeError(w, http.StatusBadRequest, "from and to query parameters are required")
 		return
 	}
 	fromDate, fromErr := time.Parse(time.DateOnly, from)
 	toDate, toErr := time.Parse(time.DateOnly, to)
-	if fromErr != nil || toErr != nil || fromDate.After(toDate) {
+	if fromErr != nil || toErr != nil || fromDate.Year() < 1 || toDate.Year() < 1 ||
+		fromDate.Format(time.DateOnly) != from || toDate.Format(time.DateOnly) != to || fromDate.After(toDate) {
 		writeError(w, http.StatusBadRequest, "from and to must be valid dates with from <= to")
+		return
+	}
+	format := query.Get("format")
+	if query.Has("format") && format != "full" {
+		writeError(w, http.StatusBadRequest, "unknown report format")
 		return
 	}
 	report, err := h.client.GetReportSummary(r.Context(), &ledgerv1.ReportSummaryRequest{From: from, To: to})
@@ -139,9 +146,15 @@ func (h *Handler) HandleReportSummary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	summary := make(map[string]json.Number, len(report.GetTotalsDecimal()))
-	for category, decimal := range report.GetTotalsDecimal() {
-		summary[category] = json.Number(decimal)
+	if format == "full" {
+		writeJSON(w, http.StatusOK, newReportSummaryResponse(report))
+		return
+	}
+	summary := make(map[string]json.Number, len(report.GetCategories()))
+	for _, row := range report.GetCategories() {
+		if spent := row.GetSpentDecimal(); strings.TrimLeft(spent, "0.") != "" {
+			summary[row.GetCategory()] = json.Number(spent)
+		}
 	}
 	writeJSON(w, http.StatusOK, summary)
 }

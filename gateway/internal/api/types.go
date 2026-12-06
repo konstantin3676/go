@@ -1,9 +1,11 @@
 package api
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -80,6 +82,39 @@ type CreateBudgetRequest struct {
 type BudgetResponse struct {
 	Category string      `json:"category"`
 	Limit    json.Number `json:"limit"`
+}
+
+type reportSummaryResponse struct {
+	From       string           `json:"from"`
+	To         string           `json:"to"`
+	Total      json.Number      `json:"total"`
+	Categories []reportCategory `json:"categories"`
+}
+
+type reportCategory struct {
+	Category           string       `json:"category"`
+	Spent              json.Number  `json:"spent"`
+	BudgetLimit        *json.Number `json:"budget_limit"`
+	BudgetUsagePercent *json.Number `json:"budget_usage_percent"`
+}
+
+func newReportSummaryResponse(report *ledgerv1.ReportSummaryResponse) reportSummaryResponse {
+	response := reportSummaryResponse{
+		From:       report.GetFrom(),
+		To:         report.GetTo(),
+		Total:      json.Number(report.GetTotalDecimal()),
+		Categories: make([]reportCategory, 0, len(report.GetCategories())),
+	}
+	for _, row := range report.GetCategories() {
+		response.Categories = append(response.Categories, reportCategory{
+			Category:           row.GetCategory(),
+			Spent:              json.Number(row.GetSpentDecimal()),
+			BudgetLimit:        (*json.Number)(row.BudgetLimitDecimal),
+			BudgetUsagePercent: (*json.Number)(row.BudgetUsagePercentDecimal),
+		})
+	}
+	slices.SortFunc(response.Categories, func(a, b reportCategory) int { return cmp.Compare(a.Category, b.Category) })
+	return response
 }
 
 type ImportSummary struct {

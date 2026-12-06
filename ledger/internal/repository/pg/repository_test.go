@@ -106,10 +106,15 @@ func TestReadOwnerSnapshots(t *testing.T) {
 	if got, err := store.ListBudgets(ctx, owner); err != nil || got.Revision != 7 || !reflect.DeepEqual(got.Items, []domain.Budget{}) {
 		t.Fatalf("ListBudgets() = %+v, %v; want empty revision 7", got, err)
 	}
-	mock.ExpectQuery(`SELECT COALESCE.*ledger_accounts WHERE owner_id = .* SUM\(amount\)::text .* WHERE owner_id = .* date BETWEEN`).
+	mock.ExpectQuery(`SELECT COALESCE.*ledger_accounts WHERE owner_id = .* SUM\(amount\).* WHERE owner_id = .* date BETWEEN .* FULL JOIN .* FROM budgets WHERE owner_id =`).
 		WithArgs(owner, "2025-09-10", "2025-09-11").
-		WillReturnRows(sqlmock.NewRows([]string{"revision", "category", "amount"}).AddRow(7, "еда", "1999999999999.98"))
-	want := domain.Snapshot[domain.ReportSummary]{Revision: 7, Items: []domain.ReportSummary{{Category: "еда", AmountDecimal: "1999999999999.98"}}}
+		WillReturnRows(sqlmock.NewRows([]string{"revision", "category", "spent", "limit"}).
+			AddRow(7, "еда", "1999999999999.98", nil).AddRow(7, "книги", "0.00", "500.00"))
+	limit := "500.00"
+	want := domain.Snapshot[domain.ReportCategoryTotals]{Revision: 7, Items: []domain.ReportCategoryTotals{
+		{Category: "еда", SpentDecimal: "1999999999999.98"},
+		{Category: "книги", SpentDecimal: "0.00", BudgetLimitDecimal: &limit},
+	}}
 	if got, err := store.Summary(ctx, owner, "2025-09-10", "2025-09-11"); err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("Summary() = %+v, %v; want %+v", got, err, want)
 	}

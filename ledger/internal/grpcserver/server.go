@@ -99,11 +99,25 @@ func (s *Server) GetReportSummary(ctx context.Context, req *ledgerv1.ReportSumma
 	if err != nil {
 		return nil, rpcError(err)
 	}
-	totals := make(map[string]string, len(report))
-	for _, item := range report {
-		totals[item.Category] = item.AmountDecimal
+	response := &ledgerv1.ReportSummaryResponse{
+		From:          report.From,
+		To:            report.To,
+		TotalDecimal:  report.TotalDecimal,
+		TotalsDecimal: make(map[string]string, len(report.Categories)),
+		Categories:    make([]*ledgerv1.ReportCategory, 0, len(report.Categories)),
 	}
-	return &ledgerv1.ReportSummaryResponse{TotalsDecimal: totals}, nil
+	for _, row := range report.Categories {
+		if row.SpentDecimal != "0.00" {
+			response.TotalsDecimal[row.Category] = row.SpentDecimal
+		}
+		response.Categories = append(response.Categories, &ledgerv1.ReportCategory{
+			Category:                  row.Category,
+			SpentDecimal:              row.SpentDecimal,
+			BudgetLimitDecimal:        row.BudgetLimitDecimal,
+			BudgetUsagePercentDecimal: row.BudgetUsagePercentDecimal,
+		})
+	}
+	return response, nil
 }
 
 func (s *Server) ImportTransactions(ctx context.Context, req *ledgerv1.ImportTransactionsRequest) (*ledgerv1.ImportTransactionsResponse, error) {

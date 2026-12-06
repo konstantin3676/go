@@ -51,6 +51,17 @@ message ReportSummaryRequest {
 message ReportSummaryResponse {
   map<string, double> totals = 1;
   map<string, string> totals_decimal = 2;
+  string from = 3;
+  string to = 4;
+  string total_decimal = 5;
+  repeated ReportCategory categories = 6;
+}
+
+message ReportCategory {
+  string category = 1;
+  string spent_decimal = 2;
+  optional string budget_limit_decimal = 3;
+  optional string budget_usage_percent_decimal = 4;
 }
 
 message ImportTransactionsRequest {

@@ -127,3 +127,12 @@ func requireValidation(t *testing.T, err error) {
 		t.Fatalf("error = %v; want *ValidationError", err)
 	}
 }
+
+func TestReportValidatesDateRangeBeforeReading(t *testing.T) {
+	svc := service.New(nil)
+	const day = "2025-09-10"
+	for _, dates := range [][2]string{{day, "2025-09-09"}, {"", day}, {day, ""}, {day, "2025-09-31"}, {"0000-01-01", day}} {
+		_, err := svc.GetReportSummary(t.Context(), owner, dates[0], dates[1])
+		requireValidation(t, err)
+	}
+}

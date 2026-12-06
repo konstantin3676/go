@@ -80,8 +80,13 @@ function cashCraftPositiveNumber_(value, label) {
 }
 
 function cashCraftCategory_(value) {
-  if (typeof value !== 'string' || !value.trim()) throw new CashCraftError('Введите категорию текстом.');
+  if (!isCashCraftCategory_(value)) throw new CashCraftError('Введите категорию текстом.');
   return value;
+}
+
+function isCashCraftCategory_(value) {
+  // Go strings.TrimSpace uses Unicode White_Space, which differs from JavaScript trim().
+  return typeof value === 'string' && /\P{White_Space}/u.test(value) && !/[\u0000\uD800-\uDFFF]/u.test(value);
 }
 
 function cashCraftDate_(value, timeZone, label) {

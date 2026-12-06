@@ -1,5 +1,8 @@
 const REPORT_HEADERS = ['Категория', 'Потрачено', 'Лимит', 'Использовано, %'];
 const REPORT_FIRST_ROW = 5;
+const REPORT_FIRST_CATEGORY_ROW = 7;
+const REPORT_WHOLE_PERCENT_FORMAT = '0%';
+const REPORT_FRACTIONAL_PERCENT_FORMAT = '0.0#%';
 
 function updateCashCraftReport_() {
   withCashCraftLock_(LockService.getDocumentLock(), () => {
@@ -21,6 +24,15 @@ function updateCashCraftReport_() {
       throw new CashCraftError('Для отчёта не хватает строк или столбцов. Расширьте лист «Отчёт» и повторите запрос.');
     }
 
+    if (report.categories.length > 0) {
+      // A single optional-decimal pattern would still show the separator on whole percentages.
+      const formats = report.categories.map(({budget_usage_percent: percent}) => [
+        percent === null || Number.isInteger(percent) ? REPORT_WHOLE_PERCENT_FORMAT : REPORT_FRACTIONAL_PERCENT_FORMAT,
+      ]);
+      sheet.getRange(REPORT_FIRST_CATEGORY_ROW, 4, formats.length, 1).setNumberFormats(formats);
+      SpreadsheetApp.flush();
+    }
+
     // Empty strings clear existing cells in the same RAW update; nulls would skip them.
     while (REPORT_FIRST_ROW + values.length <= lastRow) values.push(['', '', '', '']);
     writeCashCraftRaw_(book, sheet, 'A' + REPORT_FIRST_ROW + ':D' + lastRow, values);
@@ -31,7 +43,7 @@ function updateCashCraftReport_() {
 function cashCraftReportValues_(report, from, to) {
   const nonnegative = value => Number.isFinite(value) && value >= 0;
   const validCategory = row => {
-    if (!row || typeof row.category !== 'string' || !row.category.trim() || !nonnegative(row.spent)) return false;
+    if (!row || !isCashCraftCategory_(row.category) || !nonnegative(row.spent)) return false;
     if (row.budget_limit === null) return row.budget_usage_percent === null;
     return Number.isFinite(row.budget_limit) && row.budget_limit > 0 && nonnegative(row.budget_usage_percent);
   };

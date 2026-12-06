@@ -39,7 +39,7 @@ function setupCashCraftTemplate() {
       report.getRange('B1:B2').setNumberFormat('yyyy-mm-dd');
       report.getRange('A5').setValue('Общий итог');
       report.getRange('A6:D6').setValues([REPORT_HEADERS]).setFontWeight('bold');
-      report.getRange('D7:D').setNumberFormat('0%');
+      report.getRange('D' + REPORT_FIRST_CATEGORY_ROW + ':D').setNumberFormat(REPORT_WHOLE_PERCENT_FORMAT);
     }
 
     const csvImport = book.getSheetByName(CSV_IMPORT_SHEET) || book.insertSheet(CSV_IMPORT_SHEET);

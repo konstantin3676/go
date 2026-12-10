@@ -86,9 +86,16 @@ func run(ctx context.Context) error {
 	}
 
 	handler := api.NewHandler(ledgerv1.NewLedgerServiceClient(conn), authv1.NewAuthServiceClient(authConn), verifier)
+	routes := handler.Routes()
+	if os.Getenv("SWAGGER_UI_ENABLED") == "1" {
+		mux := http.NewServeMux()
+		mux.Handle("GET /docs/", api.SwaggerUI())
+		mux.Handle("/", routes)
+		routes = mux
+	}
 	server := &http.Server{
 		Addr:    ":" + port,
-		Handler: api.LoggingMiddleware(api.TimeoutMiddleware(timeout, handler.Routes())),
+		Handler: api.LoggingMiddleware(api.TimeoutMiddleware(timeout, routes)),
 	}
 	serverErr := make(chan error, 1)
 	log.Printf("Gateway service started on :%s", port)

@@ -1,29 +1,19 @@
 # CashCraft — система аналитики личных трат
 
-Google Таблицы (Apps Script), `curl` и другие клиенты обращаются к Gateway по
-HTTP локально или HTTPS на публичном стенде. Gateway по gRPC вызывает два сервиса:
+CashCraft помогает записывать расходы, задавать накопительные бюджеты по
+категориям и строить отчёты за выбранный период. Расходы можно загружать
+пакетом и переносить между приложениями через CSV.
 
-- [`auth`](proto/auth/v1/auth.proto) регистрирует аккаунты, хранит хеши паролей
-  в PostgreSQL и выдаёт JWT при входе;
-- [`ledger`](ledger/README.md) хранит бюджеты и расходы в PostgreSQL, проверяет
-  лимиты, строит отчёты и при включённом Redis кеширует чтение.
+- [Локальный запуск](#локальный-запуск) и [проверка через Swagger](#быстрая-проверка-в-swagger)
+- [Подключение Google Таблиц](google-sheets/README.md)
+- [Публичное развёртывание с HTTPS](deploy/README.md)
 
-[`gateway`](gateway/README.md) проверяет Bearer-токен на финансовых маршрутах,
-передаёт его в gRPC metadata, а Ledger повторно проверяет подпись и берёт
-владельца из `sub`. Списки, записи, импорты, отчёты и экспорт изолированы по
-владельцу. `GET /ping` проверяет HTTP-процесс Gateway; при запуске Gateway
-отдельно дожидается готовности Auth и Ledger по gRPC health check.
+## Локальный запуск
 
-В Ledger доменные типы и интерфейсы находятся в `internal/domain`, бизнес-правила —
-в `internal/service`, адаптер gRPC — в `internal/grpcserver`, PostgreSQL и Redis —
-в `internal/repository`. Сборка зависимостей находится в `internal/app`; миграции
-Goose запускаются отдельно. Общие protobuf-контракты лежат в [`proto/`](proto/).
-
-## Запуск через Docker Compose
-
-Понадобятся Docker с Compose (`up --wait`), Go 1.25.x, Make, Goose, OpenSSL,
-`curl` и `jq`. Команды выполняются из корня репозитория в Bash. Если Goose ещё
-не установлен, выполните `go install github.com/pressly/goose/v3/cmd/goose@v3.29.0`.
+Понадобятся Docker с Compose (`up --wait`), Go 1.25.x, Make, Goose, OpenSSL и
+`curl`. Для проверок из терминала понадобится также `jq`. Команды выполняются
+из корня репозитория в Bash. Если Goose ещё не установлен, выполните
+`go install github.com/pressly/goose/v3/cmd/goose@v3.29.0`.
 
 ```bash
 test -f .env || cp .env.example .env
@@ -61,13 +51,9 @@ chmod 600 .env && printf '\nJWT_PRIVATE_KEY_B64=%s\nJWT_PUBLIC_KEY_B64=%s\n' \
 
 Не публикуйте приватный ключ. Используйте одну пару на всех перезапусках стенда:
 смена ключа делает ранее выданные токены недействительными. В публичном окружении
-настройте постоянное хранение ключей по [инструкции публикации](gateway/README_DEPLOY.md).
-
-Для проверки Redis включите обе настройки команды ниже. Если кеш не нужен,
-оставьте `COMPOSE_PROFILES` и `REDIS_ADDR` незаданными.
+настройте постоянное хранение ключей по [инструкции развёртывания](deploy/README.md).
 
 ```bash
-export COMPOSE_PROFILES=cache REDIS_ADDR=redis:6379
 docker compose config --quiet
 docker compose up -d --wait db
 make migrate-up
@@ -81,11 +67,20 @@ Goose запускается на хосте: `DATABASE_URL` из `.env` дол�
 `AUTH_DATABASE_URL` и `LEDGER_DATABASE_URL` с адресом `db:5432`. Для отдельных
 ролей миграций можно задать `AUTH_MIGRATION_DATABASE_URL` и
 `LEDGER_MIGRATION_DATABASE_URL`. Auth и Ledger ведут отдельные журналы Goose.
-На прежней схеме Ledger `001` миграция `002` применима только к пустым таблицам
-расходов и бюджетов. Для проверки обновления используйте копию БД; порядок и
-ограничения описаны в [README Ledger](ledger/README.md#миграции).
+Для обновления существующей базы см. [ограничения миграции `002`](#миграции).
+
+Откройте [Swagger UI](http://localhost:8080/docs/). Если меняли
+`GATEWAY_HOST_PORT`, подставьте свой порт в адреса `/ping` и `/docs/`.
+Локальный Compose включает Swagger по умолчанию; `SWAGGER_UI_ENABLED=0`
+в `.env` отключает его после пересоздания Gateway.
 
 `make compose-down` останавливает стек и сохраняет том PostgreSQL.
+
+### Redis (необязательно)
+
+Чтобы включить кеш, раскомментируйте `COMPOSE_PROFILES=cache` и
+`REDIS_ADDR=redis:6379` в `.env`, затем выполните `make compose-up`.
+При пустом `REDIS_ADDR` Ledger работает без Redis.
 
 ### Локальный запуск Go-процессов
 
@@ -100,99 +95,136 @@ DATABASE_URL='postgres://postgres:postgres@127.0.0.1:5432/cashapp?sslmode=disabl
 # Терминал 2: экспортирован JWT_PUBLIC_KEY_B64; Ledger слушает :50051.
 DATABASE_URL='postgres://postgres:postgres@127.0.0.1:5432/cashapp?sslmode=disable' go -C ledger run ./cmd
 # Терминал 3: экспортирован JWT_PUBLIC_KEY_B64; Gateway слушает :8080.
-go -C gateway run .
+SWAGGER_UI_ENABLED=1 go -C gateway run .
 ```
 
 Если у базы другой `DB_HOST_PORT`, подставьте его в оба адреса. Для Redis в
 этом режиме задайте Ledger `REDIS_ADDR` с адресом, доступным с хоста.
+Gateway по умолчанию подключается к `localhost:50052` (Auth) и
+`localhost:50051` (Ledger). Если изменили адреса, задайте `AUTH_ADDR` и
+`LEDGER_ADDR` в окружении Gateway.
 
-## Быстрая проверка API
+## Как проверить работу CashCraft
 
-Зарегистрируйте новый локальный аккаунт и получите токен (срок — 900 секунд):
+### Быстрая проверка в Swagger
 
-```bash
-BASE_URL=http://localhost:8080
-credentials=$(jq -nc --arg username "demo-$(date +%s)-$$" \
-  '{username:$username,password:"demo-local-only-2026"}')
-curl -fsS "$BASE_URL/api/auth/register" -H 'Content-Type: application/json' --data "$credentials"
-TOKEN=$(curl -fsS "$BASE_URL/api/auth/login" -H 'Content-Type: application/json' \
-  --data "$credentials" | jq -er '.access_token')
-api() { curl -fsS -H "Authorization: Bearer $TOKEN" "$@"; }
+Откройте [Swagger UI](http://localhost:8080/docs/). Для каждого запроса
+раскройте маршрут, нажмите **Try it out**, заполните поля и нажмите **Execute**.
 
-api "$BASE_URL/api/budgets" -H 'Content-Type: application/json' \
-  --data '{"category":"Еда","limit":500}'
-api "$BASE_URL/api/transactions" -H 'Content-Type: application/json' \
-  --data '{"category":" еда ","amount":250,"description":"обед","date":"2025-09-10"}'
+| Шаг                                 | Запрос                                                                                                                       | Что должно получиться                                                                               |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| 1. Создайте новый локальный аккаунт | `POST /api/auth/register` с `{"username":"demo-local","password":"demo-local-only-2026"}`. Если имя занято, выберите другое. | `201`, ID и имя аккаунта.                                                                           |
+| 2. Войдите                          | `POST /api/auth/login` с теми же данными. Вставьте `access_token` в **Authorize** без префикса `Bearer`.                     | `200`, токен действителен 900 секунд.                                                               |
+| 3. Установите бюджет                | `POST /api/budgets` с `{"category":"Еда","limit":500}`                                                                       | `201`, бюджет категории `еда` с лимитом `500`.                                                      |
+| 4. Запишите расход                  | `POST /api/transactions` с `{"category":" еда ","amount":250,"description":"обед","date":"2025-09-10"}`                      | `201`, расход с ID.                                                                                 |
+| 5. Получите отчёт                   | `GET /api/reports/summary`: `from` и `to` — `2025-09-10`, `format` — `full`.                                                 | `200`, `total: 250`, `budget_limit: 500`, `budget_usage_percent: 50`. Без `format` — `{"еда":250}`. |
+| 6. Превысьте лимит                  | Повторите шаг 4 с `amount: 251` и `category: "ЕДА"`.                                                                         | `409`, итог отчёта остаётся `250`.                                                                  |
 
-SUMMARY="$BASE_URL/api/reports/summary?from=2025-09-10&to=2025-09-10"
-api "$SUMMARY"              # {"еда":250}
-api "$SUMMARY&format=full"  # total=250, budget_limit=500, budget_usage_percent=50
+### Импорт и экспорт CSV
+
+В том же аккаунте откройте `POST /api/transactions/import.csv` в Swagger и
+вставьте CSV целиком в поле тела запроса (`text/csv`):
+
+```csv
+amount,category,description,date
+40,такси,поездка,2025-09-10
+-5,еда,неверная сумма,2025-09-10
 ```
 
-Бюджет накопительный: Ledger сравнивает лимит с суммой всех расходов владельца
-по категории плюс новый расход, независимо от даты. Ровно на лимит записать
-можно, сверх лимита одиночная запись получает `409`. Без бюджета расход
-разрешён. Регистр и внешние пробелы не меняют ключ: `Еда`, `ЕДА` и `еда`
-используют один бюджет и одну строку отчёта; расходы и экспорт сохраняют
-исходное написание категории. Обе даты отчёта включены. По умолчанию видны
-только категории с расходами в периоде; `format=full` добавляет общий итог,
-текущие бюджеты, включая категории без расходов, и проценты использования.
+Ожидается `200`: `accepted: 1`, `rejected: 1`, ошибка на строке `3`. В полном
+отчёте за `2025-09-10` итог станет `290`. Вызовите
+`GET /api/transactions/export.csv` и нажмите **Download file**. В файле должны
+быть заголовок и два расхода: на `250` и `40`. Без закрывающей кавычки в
+кавычечном поле CSV API вернёт `400`, даже если до ошибки есть корректные строки;
+выгрузка после такого запроса останется прежней.
 
-### Пакетный JSON и CSV
-
-```bash
-api "$BASE_URL/api/transactions/bulk?workers=2" -H 'Content-Type: application/json' \
-  --data '[{"category":"еда","amount":250,"date":"2025-09-11"},{"category":"ЕДА","amount":251,"date":"2025-09-11"}]'
-# 200: accepted=1, rejected=1, ошибка с index=1
-
-csv_dir=$(mktemp -d)
-printf 'amount,category,description,date\n40,такси,поездка,2025-09-10\n' > "$csv_dir/import.csv"
-api "$BASE_URL/api/transactions/import.csv" -H 'Content-Type: text/csv; charset=utf-8' \
-  --data-binary @"$csv_dir/import.csv"
-api "$BASE_URL/api/transactions/export.csv" -o "$csv_dir/transactions.csv"
-```
-
-JSON bulk принимает массив; `workers` — от 1 до 32 (по умолчанию 4), `index` —
-индекс с нуля. CSV использует UTF-8 и заголовок `amount,category,description,date`;
-импорт принимает до 1 МБ и 1000 записей, а ошибки содержат физический номер
-начала записи. Ошибка структуры CSV отклоняет файл целиком. Успешный ответ
-импорта может содержать отклонённые строки. При прерывании сначала проверьте
-список расходов (`GET /api/transactions`), чтобы не записать строки повторно.
-HTTP-экспорт не ограничен 1 МБ; этот предел действует для скачивания в меню
-таблицы. Форматы и HTTP-статусы приведены в [README Gateway](gateway/README.md).
-
-## Проверка сценария задания
-
-Из корня репозитория:
+### Автоматические тесты
 
 ```bash
 make build
 make test
-coverage_dir=$(mktemp -d)
-for module in gateway ledger auth; do
-  go -C "$module" test -race -coverprofile="$coverage_dir/$module.cover.out" ./... || break
-  go -C "$module" tool cover -func="$coverage_dir/$module.cover.out"
-done
+(
+  set -e
+  coverage_dir=$(mktemp -d)
+  printf 'Профили покрытия: %s\n' "$coverage_dir"
+  for module in gateway ledger auth; do
+    go -C "$module" test -race -coverprofile="$coverage_dir/$module.cover.out" ./...
+    go -C "$module" tool cover -func="$coverage_dir/$module.cover.out"
+  done
+)
 ```
 
-Если Go в `PATH` другой версии, используйте Go 1.25.x для Ledger, например
+Для этих команд используйте Go 1.25.x. Если Go в `PATH` другой версии, укажите
+Go 1.25.x для Ledger явно, например
 `make build test LEDGER_GO=/path/to/go1.25/bin/go`, и ту же версию для его
 `go test -race`. Профили покрытия хранятся вне репозитория.
 
-Для локальной приёмки проверьте два аккаунта до и после прогрева кеша, расходы
-ниже, ровно на границе и сверх лимита, конкурирующие записи, полный отчёт за день
-и диапазон, Redis [hit/miss и TTL](ledger/README.md#проверка-redis), смешанный CSV
-и CSV с ошибкой структуры. После перезапуска базы, Auth, Ledger и Gateway
-повторите вход, сверьте списки и отчёт. На публичном стенде проверьте `/ping`
-по HTTPS и `401` без токена, затем отправку расхода, отчёт, импорт и скачивание
-из [меню приватной таблицы](google-sheets/README.md). Для сдачи сохраните
-результаты тестов, профили, вывод Redis и материалы таблицы без учётных данных
-и токенов. Пошаговый сценарий в рабочей копии спецификации —
-`specs/001-complete-expense-analytics/quickstart.md`.
+### Изоляция аккаунтов и перезапуск
+
+1. Создайте второй аккаунт и вставьте его токен в **Authorize** (при необходимости
+   сначала нажмите **Logout**). `GET /api/budgets` и `GET /api/transactions`
+   должны вернуть `[]`, полный отчёт за ту же дату — `total: 0`.
+2. Выполните `make compose-down`, затем `make compose-up`. Это перезапустит
+   контейнеры, сохранив том PostgreSQL. Миграции повторно запускать не нужно.
+3. Войдите в первый аккаунт. Проверьте, что бюджет, расходы и итог отчёта
+   совпадают с результатом до перезапуска. Если выполнили пример CSV, итог — `290`.
+
+Для проверки на границе лимита установите в новой категории бюджет `0.30`
+и запишите расходы `0.10` и `0.20`: оба должны сохраниться, следующий на `0.01`
+получит `409`. Для проверки конкурентной записи установите другой бюджет на
+`100` и отправьте из двух вкладок два расхода по `60` в эту категорию: ожидаются
+один `201` и один `409`.
+
+### Токен для проверок из терминала
+
+Используйте имя и пароль аккаунта, созданного в Swagger. Если срок токена истёк,
+повторите этот блок. Для нестандартного порта измените `BASE_URL`.
+
+```bash
+BASE_URL=http://localhost:8080
+read -rp 'Имя аккаунта: ' username
+read -rsp 'Пароль: ' password; printf '\n'
+TOKEN=$(
+  jq -nc --arg username "$username" --arg password "$password" \
+    '{username: $username, password: $password}' |
+    curl -fsS "$BASE_URL/api/auth/login" -H 'Content-Type: application/json' \
+      --data-binary @- | jq -er '.access_token'
+)
+unset password
+api() { curl -sS -H "Authorization: Bearer ${TOKEN:?Сначала войдите в аккаунт}" "$@"; }
+```
+
+### Проверка Redis
+
+Включите [Redis](#redis-необязательно) и [получите токен аккаунта](#токен-для-проверок-из-терминала). Возьмите
+диапазон, который этот аккаунт ещё не запрашивал, чтобы первый отчёт
+действительно рассчитывался из PostgreSQL:
+
+```bash
+summary="$BASE_URL/api/reports/summary?from=2025-09-09&to=2025-09-10&format=full"
+api --fail "$BASE_URL/api/budgets"; printf '\n'
+api --fail "$summary"; printf '\n'
+api --fail "$summary"; printf '\n'
+docker compose logs --tail=50 ledger | grep -E 'report cache (hit|miss)'
+for pattern in 'ledger:v1:budgets:*' 'ledger:v2:summary:*'; do
+  printf '%s\n' "$pattern"
+  docker compose exec -T redis redis-cli --scan --pattern "$pattern" |
+    while IFS= read -r key; do
+      docker compose exec -T redis redis-cli TTL "$key" </dev/null
+    done
+done
+```
+
+Первый отчёт даёт `miss`, второй — `hit` с тем же результатом. Сразу после
+чтения TTL активных ключей положительный и не превышает 20 секунд для бюджетов
+и 30 секунд для отчёта. Через 30 секунд без обновления ключа запрос снова даёт
+`miss`. Измените бюджет для `еда`, например с `500` на `1000`, и сразу запросите
+тот же отчёт: он должен показывать новый лимит и использование `25%` при
+расходе `250`, даже до истечения TTL прежнего ключа.
 
 ### Проверка таймаута и остановки heartbeat
 
-На локальном учебном стенде с `REQUEST_TIMEOUT=2s` откройте `docker compose exec db
+На локальном стенде с `REQUEST_TIMEOUT=2s` (значение по умолчанию) откройте `docker compose exec db
 psql -U postgres -d cashapp` в отдельном терминале и выполните:
 
 ```sql
@@ -200,11 +232,11 @@ BEGIN;
 LOCK TABLE expenses IN ACCESS EXCLUSIVE MODE;
 ```
 
-С действующим `TOKEN` запросите отчёт за незакешированный диапазон, например:
+С [действующим токеном](#токен-для-проверок-из-терминала) запросите отчёт за
+незакешированный диапазон, например:
 
 ```bash
-curl -i -H "Authorization: Bearer $TOKEN" \
-  "$BASE_URL/api/reports/summary?from=2025-09-01&to=2025-09-29"
+api -i "$BASE_URL/api/reports/summary?from=2025-09-01&to=2025-09-29"
 docker compose logs --tail=50 ledger
 ```
 
@@ -214,8 +246,70 @@ docker compose logs --tail=50 ledger
 Запуск и остановку heartbeat при отмене расчёта проверяет тест
 `TestReportHeartbeatLifecycle` (`go -C ledger test -race ./internal/service`).
 
-### Генерация gRPC-кода
+Проверки публичного HTTPS и работы в браузере Google Таблиц описаны в
+[инструкции развёртывания](deploy/README.md#4-проверка-с-внешней-машины) и
+[инструкции Таблиц](google-sheets/README.md#проверка-на-публичном-стенде).
 
-После изменения `.proto` установите `protoc`, `protoc-gen-go` и
-`protoc-gen-go-grpc`, выполните `make proto` из корня и обновляйте сервисы вместе
-после применения миграций.
+## Как устроен CashCraft
+
+Google Таблицы и другие HTTP-клиенты обращаются к Gateway, который вызывает
+Auth и Ledger по gRPC. Auth хранит хеши паролей в PostgreSQL и выдаёт JWT.
+Gateway проверяет Bearer-токен и передаёт его в gRPC metadata. Ledger проверяет
+его повторно, определяет владельца по `sub` и ограничивает чтение и запись
+данными этого аккаунта. `GET /ping` проверяет HTTP-сервер Gateway; при запуске
+Gateway отдельно дожидается готовности Auth и Ledger по gRPC health check.
+
+- **Бюджет.** Ledger сравнивает лимит с расходами за всё время плюс новый расход.
+  Расход ровно на остаток и расход без бюджета разрешены. Для бюджета и отчёта
+  категория сопоставляется без учёта регистра и внешних пробелов; список и
+  экспорт сохраняют исходное написание. PostgreSQL сериализует записи одного
+  владельца: проверка лимита и запись выполняются в одной транзакции.
+- **Отчёт.** Обе даты включены. Ответ по умолчанию — суммы по категориям с
+  расходами. `format=full` добавляет общий итог, текущие бюджеты (в том числе
+  без расходов) и проценты использования. Ledger считает категории параллельно;
+  при отмене запроса вычисления и heartbeat завершаются.
+- **Кеш.** Redis хранит бюджеты и отчёты с ключами, включающими владельца и
+  ревизию данных. Новая запись меняет ревизию в PostgreSQL, поэтому старый
+  результат больше не используется. Если Redis недоступен, Ledger читает из
+  PostgreSQL.
+- **Импорт и экспорт.** Структурная ошибка отклоняет весь запрос; ошибки
+  отдельных расходов возвращаются вместе со счётчиками принятых и отклонённых
+  записей. Пакетный JSON использует от 1 до 32 воркеров (по умолчанию 4) и
+  возвращает индексы ошибок с нуля. CSV обрабатывается в порядке файла;
+  в ошибках указаны физические номера начала записей. Импорт CSV принимает
+  UTF-8 до 1 МБ и 1000 записей; ограничение 1 МБ
+  на скачивание относится к меню Таблиц. HTTP-экспорт отдаёт полный файл.
+  После прерванного импорта проверьте список расходов перед повтором: часть
+  записей могла сохраниться.
+
+Маршруты, схемы и HTTP-статусы описаны в
+[OpenAPI](gateway/internal/api/docs/openapi.yaml) и доступны в Swagger UI.
+
+## Разработка и миграции
+
+- [`gateway/`](gateway/) — HTTP API, проверка токенов и gRPC-клиенты.
+- [`auth/`](auth/) — регистрация, вход и выдача JWT.
+- [`ledger/`](ledger/) — бизнес-правила в `internal/service`, доменные типы в
+  `internal/domain`, gRPC-адаптер в `internal/grpcserver`, работа с хранилищами
+  в `internal/repository`, сборка зависимостей в `internal/app`.
+- [`proto/`](proto/) — общие protobuf-контракты. После изменения `.proto`
+  установите `protoc`, `protoc-gen-go` и `protoc-gen-go-grpc` и выполните `make proto`.
+
+Для Ledger используйте Go 1.25.x. Ключи категорий вычисляются через
+`strings.TrimSpace` и Unicode case folding (`cases.Fold()`). Перед обновлением
+версий Go или `golang.org/x/text` (сейчас `v0.36.0`) сравните ключи на существующих категориях:
+если результат меняется, проверьте, не совпадут ли ключи двух бюджетов одного
+владельца, прежде чем пересчитывать ключи в базе.
+
+### Миграции
+
+Goose запускается отдельно от сервисов. Ledger ведёт журнал `goose_db_version`,
+Auth — `goose_db_version_auth`. Перед обновлением со схемы Ledger `001`
+остановите все экземпляры Ledger и другие процессы, которые записывают в
+`budgets` или `expenses`. Оставьте PostgreSQL запущенным, сделайте резервную
+копию и проверьте миграцию `002_owner_scope` на отдельной копии БД.
+
+`002` применяется только при пустых `budgets` и `expenses`. Если есть записи,
+Goose откатывает попытку и данные сохраняются; такую БД нужно переносить
+отдельно с явным назначением владельцев. Автоматического отката `002` нет:
+для возврата восстановите резервную копию. После миграций обновляйте сервисы вместе.

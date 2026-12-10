@@ -1,0 +1,433 @@
+openapi: 3.0.3
+info:
+  title: CashCraft API
+  version: '1.0'
+  description: Зарегистрируйтесь, получите access_token через вход и вставьте его в Authorize без префикса Bearer.
+servers:
+  - url: /
+security:
+  - bearerAuth: []
+tags:
+  - name: Сервис
+  - name: Аккаунт
+  - name: Бюджеты
+  - name: Расходы
+  - name: Отчёты
+paths:
+  /ping:
+    get:
+      tags: [Сервис]
+      summary: Проверить доступность Gateway
+      operationId: ping
+      security: []
+      responses:
+        '200':
+          description: Gateway отвечает
+          content:
+            text/plain:
+              schema: {type: string, example: pong}
+        '504': {$ref: '#/components/responses/Timeout'}
+  /api/auth/register:
+    post:
+      tags: [Аккаунт]
+      summary: Зарегистрировать аккаунт
+      operationId: register
+      security: []
+      requestBody: {$ref: '#/components/requestBodies/Credentials'}
+      responses:
+        '201':
+          description: Аккаунт создан
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Account'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '409': {$ref: '#/components/responses/UsernameConflict'}
+        '429': {$ref: '#/components/responses/AuthRateLimit'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/AuthUnavailable'}
+        '504': {$ref: '#/components/responses/Timeout'}
+  /api/auth/login:
+    post:
+      tags: [Аккаунт]
+      summary: Войти и получить JWT
+      operationId: login
+      security: []
+      requestBody: {$ref: '#/components/requestBodies/Credentials'}
+      responses:
+        '200':
+          description: Токен выдан на 900 секунд
+          headers:
+            Cache-Control:
+              schema: {type: string, example: no-store}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Token'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/InvalidCredentials'}
+        '429': {$ref: '#/components/responses/AuthRateLimit'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/AuthUnavailable'}
+        '504': {$ref: '#/components/responses/Timeout'}
+  /api/budgets:
+    get:
+      tags: [Бюджеты]
+      summary: Получить бюджеты текущего аккаунта
+      operationId: listBudgets
+      responses:
+        '200':
+          description: Массив бюджетов с нормализованными названиями категорий
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/Budget'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '504': {$ref: '#/components/responses/Timeout'}
+    post:
+      tags: [Бюджеты]
+      summary: Установить или заменить лимит категории
+      description: Лимит сравнивается с расходами за всё время, независимо от периода отчёта. Регистр и внешние пробелы категории не влияют на совпадение.
+      operationId: setBudget
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Budget'}
+      responses:
+        '201':
+          description: Лимит сохранён, в том числе при замене
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Budget'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '504': {$ref: '#/components/responses/Timeout'}
+  /api/transactions:
+    get:
+      tags: [Расходы]
+      summary: Получить расходы текущего аккаунта
+      operationId: listTransactions
+      responses:
+        '200':
+          description: Массив расходов с исходным написанием категорий
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/Transaction'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '504': {$ref: '#/components/responses/Timeout'}
+    post:
+      tags: [Расходы]
+      summary: Записать расход
+      description: Расход ровно на остаток лимита и расход без бюджета разрешены.
+      operationId: createTransaction
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/NewTransaction'}
+      responses:
+        '201':
+          description: Расход сохранён
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Transaction'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '409': {$ref: '#/components/responses/BudgetExceeded'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '504': {$ref: '#/components/responses/Timeout'}
+  /api/transactions/bulk:
+    post:
+      tags: [Расходы]
+      summary: Импортировать пакет расходов из JSON
+      description: Некорректная структура отклоняет весь запрос. Ошибки отдельных расходов возвращаются в ответе по индексам с нуля. Порядок сохранения не гарантируется.
+      operationId: importTransactions
+      parameters:
+        - name: workers
+          in: query
+          description: Количество параллельных обработчиков
+          schema: {type: integer, minimum: 1, maximum: 32, default: 4}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              items: {$ref: '#/components/schemas/NewTransaction'}
+      responses:
+        '200':
+          description: Пакет обработан; отдельные записи могли быть отклонены
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BulkResult'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '504': {$ref: '#/components/responses/Timeout'}
+  /api/transactions/import.csv:
+    post:
+      tags: [Расходы]
+      summary: Импортировать расходы из CSV
+      description: >-
+        Передайте исходный CSV как тело запроса. Кодировка UTF-8, BOM допустим.
+        Заголовок — amount,category,description,date; разделитель — запятая.
+        Максимум 1 МиБ и 1000 записей. Ошибка формата отклоняет весь файл,
+        ошибка значения или бюджета — отдельную запись. Строки обрабатываются по порядку файла.
+      operationId: importTransactionsCsv
+      requestBody:
+        required: true
+        content:
+          text/csv:
+            schema: {type: string}
+            example: |
+              amount,category,description,date
+              40,такси,поездка,2025-09-10
+              -5,еда,неверная сумма,2025-09-10
+      responses:
+        '200':
+          description: Файл обработан; номера ошибок относятся к физическим строкам
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CsvResult'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '413': {$ref: '#/components/responses/CsvTooLarge'}
+        '415': {$ref: '#/components/responses/CsvMediaType'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '504': {$ref: '#/components/responses/Timeout'}
+  /api/transactions/export.csv:
+    get:
+      tags: [Расходы]
+      summary: Скачать все расходы текущего аккаунта в CSV
+      description: Записи идут по ID, исходные категории и описания сохраняются. При пустом списке файл содержит только заголовок. Лимит скачивания из меню Таблиц к HTTP API не применяется.
+      operationId: exportTransactionsCsv
+      responses:
+        '200':
+          description: Полный CSV в UTF-8
+          headers:
+            Content-Disposition:
+              schema: {type: string, example: 'attachment; filename="transactions.csv"'}
+          content:
+            text/csv:
+              schema: {type: string, format: binary}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '504': {$ref: '#/components/responses/Timeout'}
+  /api/reports/summary:
+    get:
+      tags: [Отчёты]
+      summary: Получить отчёт за период
+      description: >-
+        Обе даты включены. Без format ответ содержит только суммы расходов по категориям.
+        С format=full ответ включает общий итог и категории с расходами или бюджетами,
+        отсортированные по названию.
+      operationId: getReportSummary
+      parameters:
+        - {name: from, in: query, required: true, schema: {type: string, format: date}, example: '2025-09-10'}
+        - {name: to, in: query, required: true, schema: {type: string, format: date}, example: '2025-09-10'}
+        - name: format
+          in: query
+          description: Укажите full для полной сводки, либо не передавайте параметр
+          schema: {type: string, enum: [full]}
+      responses:
+        '200':
+          description: Суммы по категориям или полная сводка
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - {$ref: '#/components/schemas/CategoryTotals'}
+                  - {$ref: '#/components/schemas/ReportSummary'}
+              examples:
+                totals:
+                  summary: Без параметра format
+                  value: {еда: 250, такси: 40}
+                full:
+                  summary: С параметром format=full
+                  value:
+                    from: '2025-09-10'
+                    to: '2025-09-10'
+                    total: 290
+                    categories:
+                      - {category: еда, spent: 250, budget_limit: 1000, budget_usage_percent: 25}
+                      - {category: такси, spent: 40, budget_limit: null, budget_usage_percent: null}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '504': {$ref: '#/components/responses/Timeout'}
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  requestBodies:
+    Credentials:
+      required: true
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Credentials'}
+  responses:
+    BadRequest:
+      description: Неверное тело запроса или параметры
+      content: &errorContent
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Unauthorized:
+      description: JWT отсутствует, недействителен или истёк
+      headers:
+        WWW-Authenticate:
+          schema: {type: string, example: Bearer}
+      content: *errorContent
+    InvalidCredentials:
+      description: Неверный логин или пароль
+      content: *errorContent
+    UsernameConflict:
+      description: Логин уже занят
+      content: *errorContent
+    BudgetExceeded:
+      description: Бюджет категории превышен
+      content: *errorContent
+    AuthRateLimit:
+      description: Превышен лимит запросов к Auth
+      content: *errorContent
+    CsvTooLarge:
+      description: Превышен предел размера CSV или количества записей
+      content: *errorContent
+    CsvMediaType:
+      description: Требуется Content-Type text/csv с кодировкой UTF-8
+      content: *errorContent
+    InternalError:
+      description: Внутренняя ошибка сервиса
+      content: *errorContent
+    AuthUnavailable:
+      description: Auth недоступен
+      content: *errorContent
+    Timeout:
+      description: Время запроса истекло или запрос отменён. Запись могла сохраниться; перед повтором проверьте данные.
+      content: *errorContent
+  schemas:
+    Credentials:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+          description: После обрезки пробелов и перевода ASCII в нижний регистр — 3–64 символа из a–z, 0–9, ._-
+          example: demo-user
+        password:
+          type: string
+          format: password
+          description: При регистрации 12–128 символов Unicode и не более 512 байт UTF-8
+          example: demo-password-2026
+    Account:
+      type: object
+      required: [id, username]
+      properties:
+        id: {type: string, format: uuid, example: '11111111-1111-4111-8111-111111111111'}
+        username: {type: string, example: demo-user}
+    Token:
+      type: object
+      required: [access_token, token_type, expires_in]
+      properties:
+        access_token: {type: string, description: Подписанный JWT}
+        token_type: {type: string, example: Bearer}
+        expires_in: {type: integer, example: 900}
+    Money:
+      type: number
+      minimum: 0.01
+      maximum: 999999999999.99
+      multipleOf: 0.01
+      example: 250
+    Category:
+      type: string
+      minLength: 1
+      description: Не может состоять только из пробелов
+      example: еда
+    Budget:
+      type: object
+      required: [category, limit]
+      properties:
+        category: {$ref: '#/components/schemas/Category'}
+        limit: {$ref: '#/components/schemas/Money'}
+      example: {category: еда, limit: 1000}
+    NewTransaction:
+      type: object
+      required: [amount, category, date]
+      properties:
+        amount: {$ref: '#/components/schemas/Money'}
+        category: {$ref: '#/components/schemas/Category'}
+        description: {type: string, example: обед}
+        date: {type: string, format: date, example: '2025-09-10'}
+    Transaction:
+      allOf:
+        - {$ref: '#/components/schemas/NewTransaction'}
+        - type: object
+          required: [id, description]
+          properties:
+            id: {type: integer, format: int64, example: 1}
+    ImportCounts:
+      type: object
+      required: [accepted, rejected]
+      properties:
+        accepted: {type: integer, format: int64, minimum: 0, example: 1}
+        rejected: {type: integer, format: int64, minimum: 0, example: 1}
+    BulkResult:
+      allOf:
+        - {$ref: '#/components/schemas/ImportCounts'}
+        - type: object
+          required: [errors]
+          properties:
+            errors:
+              type: array
+              items:
+                type: object
+                required: [index, error]
+                properties:
+                  index: {type: integer, format: int64, minimum: 0, example: 1}
+                  error: {type: string, example: budget exceeded}
+    CsvResult:
+      allOf:
+        - {$ref: '#/components/schemas/ImportCounts'}
+        - type: object
+          required: [errors]
+          properties:
+            errors:
+              type: array
+              items:
+                type: object
+                required: [line, error]
+                properties:
+                  line: {type: integer, format: int64, minimum: 1, example: 3}
+                  error: {type: string, example: transaction amount must be positive}
+    CategoryTotals:
+      type: object
+      additionalProperties: {type: number, minimum: 0}
+    ReportSummary:
+      type: object
+      required: [from, to, total, categories]
+      properties:
+        from: {type: string, format: date}
+        to: {type: string, format: date}
+        total: {type: number, minimum: 0}
+        categories:
+          type: array
+          items: {$ref: '#/components/schemas/ReportCategory'}
+    ReportCategory:
+      type: object
+      required: [category, spent, budget_limit, budget_usage_percent]
+      properties:
+        category: {$ref: '#/components/schemas/Category'}
+        spent: {type: number, minimum: 0}
+        budget_limit: {type: number, nullable: true}
+        budget_usage_percent: {type: number, minimum: 0, nullable: true}
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: {type: string}

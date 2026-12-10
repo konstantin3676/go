@@ -1,5 +1,7 @@
 # Публичное развёртывание CashCraft на Linux VM
 
+[К основному README CashCraft](../README.md)
+
 Нужны Linux VM с Docker и Compose **2.24.4+**, Go и Goose (`goose -version`),
 OpenSSL и управляемое DNS-имя, например `api.example.com`. Все команды на VM
 выполняются в Bash из корня репозитория. Инструкция рассчитана на новый том

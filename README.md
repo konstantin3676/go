@@ -140,9 +140,39 @@ amount,category,description,date
 
 ### Автоматические тесты
 
+**Через Docker, без установки Go.** С запущенным Docker выполните из корня
+репозитория:
+
+```bash
+docker run --rm \
+  --mount "type=bind,src=$PWD,dst=/src,readonly" \
+  --workdir /src \
+  --env GOTOOLCHAIN=local \
+  golang:1.25-bookworm \
+  make test
+```
+
+Образ содержит Go 1.25 и `make`. Команда запускает тесты всех трёх модулей;
+поднимать Compose, PostgreSQL и Redis не нужно.
+
+**С локальным Go — сборка и тесты:**
+
 ```bash
 make build
 make test
+```
+
+Цели `make build` и `make test` требуют Go 1.25.x для Ledger. Если в `PATH`
+стоит другая версия, укажите путь к Go 1.25.x через `LEDGER_GO`:
+`make build test LEDGER_GO=/path/to/go1.25/bin/go`.
+
+### Покрытие тестов
+
+Из корня репозитория запустите тесты с `-race` и выведите покрытие по функциям.
+Этот блок вызывает `go test` напрямую, поэтому проверка на Go 1.25.x из
+`Makefile` не применяется.
+
+```bash
 (
   set -e
   coverage_dir=$(mktemp -d)
@@ -154,10 +184,7 @@ make test
 )
 ```
 
-Для этих команд используйте Go 1.25.x. Если Go в `PATH` другой версии, укажите
-Go 1.25.x для Ledger явно, например
-`make build test LEDGER_GO=/path/to/go1.25/bin/go`, и ту же версию для его
-`go test -race`. Профили покрытия хранятся вне репозитория.
+Профили покрытия сохраняются во временном каталоге; его путь выводится в терминал.
 
 ### Изоляция аккаунтов и перезапуск
 

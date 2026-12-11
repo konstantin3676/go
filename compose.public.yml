@@ -50,7 +50,7 @@ services:
   caddy:
     image: caddy:2-alpine
     environment:
-      PUBLIC_DOMAIN: "${PUBLIC_DOMAIN:?Set the public Gateway DNS name}"
+      PUBLIC_DOMAIN: "${PUBLIC_DOMAIN:?Set the public Gateway IPv4 address or hostname}"
       GATEWAY_PORT: "${GATEWAY_PORT:-8080}"
     ports:
       - "80:80"

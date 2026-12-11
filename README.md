@@ -138,6 +138,10 @@ amount,category,description,date
 кавычечном поле CSV API вернёт `400`, даже если до ошибки есть корректные строки;
 выгрузка после такого запроса останется прежней.
 
+Для отдельного показа в Google Таблицах есть [готовый CSV](examples/csv/expenses-demo.csv)
+и [сценарий демонстрации](google-sheets/README.md#демо-с-готовым-csv): 22 принятые
+записи, 2 отклонённые, итог отчёта — 2060.
+
 ### Автоматические тесты
 
 **Через Docker, без установки Go.** С запущенным Docker выполните из корня
@@ -274,7 +278,7 @@ docker compose logs --tail=50 ledger
 `TestReportHeartbeatLifecycle` (`go -C ledger test -race ./internal/service`).
 
 Проверки публичного HTTPS и работы в браузере Google Таблиц описаны в
-[инструкции развёртывания](deploy/README.md#4-проверка-с-внешней-машины) и
+[инструкции развёртывания](deploy/README.md#5-проверка-с-внешней-машины) и
 [инструкции Таблиц](google-sheets/README.md#проверка-на-публичном-стенде).
 
 ## Как устроен CashCraft

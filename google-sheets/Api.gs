@@ -51,14 +51,18 @@ function cashCraftOrigin_(address) {
   if (match) {
     const [, host, portText] = match;
     const labels = host.split('.');
-    const validHost = host.length <= 253 && labels.length > 1 && /[a-z]/.test(labels[labels.length - 1]) &&
+    const lastLabel = labels[labels.length - 1];
+    const validIPv4 = labels.length === 4 &&
+      labels.every(label => /^(0|[1-9][0-9]{0,2})$/.test(label) && Number(label) <= 255);
+    const validDNSName = host.length <= 253 && labels.length > 1 && /[a-z]/.test(lastLabel) &&
+      !/^0x[0-9a-f]*$/.test(lastLabel) &&
       labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
     const port = portText === undefined ? 443 : Number(portText);
-    if (validHost && port > 0 && port <= 65535) {
+    if ((validIPv4 || validDNSName) && port > 0 && port <= 65535) {
       return 'https://' + host + (port === 443 ? '' : ':' + port);
     }
   }
-  throw new CashCraftError('Введите HTTPS-адрес Gateway с DNS-именем без пути, например https://api.example.com.');
+  throw new CashCraftError('Введите HTTPS-адрес Gateway без пути: например, https://203.0.113.10 или https://api.example.com.');
 }
 
 function readCashCraftSession_(properties) {

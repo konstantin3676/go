@@ -59,6 +59,61 @@ function writeCashCraftRowResult_(book, sheet, row, isExpense, values) {
   writeCashCraftRaw_(book, sheet, range, [values]);
 }
 
+function updateCashCraftSavedRows_(sheetName, firstColumn, headers, path, toRow) {
+  withCashCraftLock_(LockService.getDocumentLock(), () => {
+    const book = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = book.getSheetByName(sheetName);
+    if (!sheet) throw new CashCraftError('Создайте лист «' + sheetName + '» по шаблону CashCraft.');
+
+    const records = cashCraftRequest_(path, {method: 'get', expectedStatus: 200});
+    if (!Array.isArray(records)) throw new CashCraftError('API вернул некорректный список.');
+    const title = 'Сохранено на сервере';
+    const width = headers.length;
+    const empty = Array(width).fill('');
+    const values = [[title, ...empty.slice(1)], headers, ...records.map(toRow)];
+
+    const lastColumn = firstColumn + width - 1;
+    const maxColumns = sheet.getMaxColumns();
+    const lastRow = Math.max(2, sheet.getLastRow());
+    const maxRows = sheet.getMaxRows();
+    if (lastColumn > maxColumns) sheet.insertColumnsAfter(maxColumns, lastColumn - maxColumns);
+
+    const [[currentTitle], currentHeaders] = sheet.getRange(1, firstColumn, 2, width).getValues();
+    const alreadyUsed = currentTitle === title && headers.every((header, index) => currentHeaders[index] === header);
+    const existing = sheet.getRange(1, firstColumn, lastRow, width);
+    if (!alreadyUsed && !existing.isBlank()) {
+      throw new CashCraftError('Диапазон ' + existing.getA1Notation() + ' на листе «' + sheetName +
+        '» занят. Перенесите свои данные из этого диапазона перед обновлением.');
+    }
+
+    // Clear any stale rows in the same RAW update, without touching the entry columns.
+    if (alreadyUsed) {
+      while (values.length < lastRow) values.push(empty);
+    }
+    if (values.length > maxRows) sheet.insertRowsAfter(maxRows, values.length - maxRows);
+    const range = sheet.getRange(1, firstColumn, values.length, width).getA1Notation();
+    SpreadsheetApp.flush();
+    writeCashCraftRaw_(book, sheet, range, values);
+    book.toast('Лист «' + sheetName + '»: загружено записей — ' + records.length + '.', 'CashCraft');
+  });
+}
+
+function cashCraftSavedExpense_(record) {
+  if (!record || !Number.isFinite(record.amount) || record.amount <= 0 || !isCashCraftCategory_(record.category) ||
+      typeof record.description !== 'string' || !Number.isSafeInteger(record.id) || record.id <= 0) {
+    throw new CashCraftError('API вернул некорректную запись расхода.');
+  }
+  const date = cashCraftDate_(record.date, '', 'Дата расхода с сервера');
+  return [record.amount, record.category, record.description, date, String(record.id)];
+}
+
+function cashCraftSavedBudget_(record) {
+  if (!record || !isCashCraftCategory_(record.category) || !Number.isFinite(record.limit) || record.limit <= 0) {
+    throw new CashCraftError('API вернул некорректную запись бюджета.');
+  }
+  return [record.category, record.limit];
+}
+
 function expenseInput_([amount, category, description, date], timeZone) {
   return {
     amount: cashCraftPositiveNumber_(amount, 'Сумма'),

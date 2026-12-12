@@ -10,21 +10,21 @@
 <body>
   <form id="upload">
     <label>CSV-файл (до 1 МиБ)
-      <input id="file" name="file" type="file" accept=".csv,text/csv" required>
+      <input id="file" type="file" accept=".csv,text/csv" required>
     </label>
-    <button id="submit" type="submit">Импортировать</button>
+    <button id="import-button" type="submit">Импортировать</button>
   </form>
   <p id="status" role="status"></p>
   <ul id="errors"></ul>
   <script>
     const form = document.getElementById('upload');
     const file = document.getElementById('file');
-    const submit = document.getElementById('submit');
+    const importButton = document.getElementById('import-button');
     const feedback = document.getElementById('status');
     const errors = document.getElementById('errors');
 
     function showResult(result) {
-      submit.disabled = false;
+      importButton.disabled = false;
       if (!result.ok) {
         feedback.textContent = result.message;
         return;
@@ -40,29 +40,52 @@
       }
     }
 
+    function showUnconfirmedResult() {
+      showResult({
+        ok: false,
+        message: 'Не удалось подтвердить результат импорта. Часть строк могла сохраниться. ' +
+          'Перед повторной отправкой проверьте список расходов через API.',
+      });
+    }
+
     form.addEventListener('submit', event => {
       event.preventDefault();
-      if (submit.disabled) return;
+      if (importButton.disabled) return;
       errors.replaceChildren();
       const selected = file.files[0];
       if (!selected) {
         feedback.textContent = 'Выберите один CSV-файл.';
         return;
       }
+      if (selected.size === 0) {
+        feedback.textContent = 'Файл пуст.';
+        return;
+      }
       if (selected.size > 1024 * 1024) {
         feedback.textContent = 'Размер CSV-файла превышает 1 МиБ.';
         return;
       }
-      submit.disabled = true;
-      feedback.textContent = 'Импорт CSV…';
-      google.script.run
-        .withSuccessHandler(showResult)
-        .withFailureHandler(() => showResult({
-          ok: false,
-          message: 'Не удалось подтвердить результат импорта. Часть строк могла сохраниться. ' +
-            'Перед повторной отправкой проверьте список расходов через API.',
-        }))
-        .importCashCraftCsv(form);
+      importButton.disabled = true;
+      feedback.textContent = 'Чтение CSV…';
+      const reader = new FileReader();
+      reader.addEventListener('loadend', () => {
+        if (reader.result === null) {
+          showResult({ok: false, message: 'Не удалось прочитать CSV-файл.'});
+          return;
+        }
+
+        const base64 = reader.result.slice(reader.result.lastIndexOf(',') + 1);
+        feedback.textContent = 'Импорт CSV…';
+        try {
+          google.script.run
+            .withSuccessHandler(showResult)
+            .withFailureHandler(showUnconfirmedResult)
+            .importCashCraftCsv(base64);
+        } catch (_) {
+          showUnconfirmedResult();
+        }
+      });
+      reader.readAsDataURL(selected);
     });
   </script>
 </body>

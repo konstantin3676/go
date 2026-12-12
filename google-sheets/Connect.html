@@ -12,43 +12,67 @@
 <body>
   <form id="connection" method="post">
     <label>HTTPS-адрес Gateway
-      <input id="address" type="url" placeholder="https://203.0.113.10" required>
+      <input id="address" type="url" value="<?= defaultAddress ?>" required>
     </label>
     <label>Логин
       <input id="username" type="text" autocomplete="username" required>
     </label>
     <label>Пароль
-      <input id="password" type="password" autocomplete="current-password" required>
+      <input id="password" type="password" autocomplete="<?= registering ? 'new-password' : 'current-password' ?>" required>
     </label>
-    <button id="submit" type="submit">Подключиться</button>
+    <? if (registering) { ?>
+      <label>Повторите пароль
+        <input id="password-confirmation" type="password" autocomplete="new-password" required>
+      </label>
+      <p>Логин: 3–64 символа, латинские буквы, цифры, точки, подчёркивания и дефисы. Пароль: 12–128 символов.</p>
+    <? } ?>
+    <button id="auth-button" type="submit"><?= registering ? 'Зарегистрироваться' : 'Подключиться' ?></button>
     <p id="status" role="status"></p>
   </form>
   <script>
     const form = document.getElementById('connection');
-    const submit = document.getElementById('submit');
+    const authButton = document.getElementById('auth-button');
     const feedback = document.getElementById('status');
     const password = document.getElementById('password');
+    const confirmation = document.getElementById('password-confirmation');
 
     function showFailure(message) {
       feedback.textContent = message;
-      submit.disabled = false;
+      authButton.disabled = false;
       password.focus();
     }
 
     form.addEventListener('submit', event => {
       event.preventDefault();
-      if (submit.disabled) return;
-      submit.disabled = true;
-      feedback.textContent = 'Подключение…';
+      if (authButton.disabled) return;
+      if (confirmation && confirmation.value !== password.value) {
+        feedback.textContent = 'Пароли не совпадают.';
+        confirmation.focus();
+        return;
+      }
+
+      authButton.disabled = true;
+      feedback.textContent = confirmation ? 'Регистрация…' : 'Подключение…';
       const secret = password.value;
       password.value = '';
-      google.script.run
+      if (confirmation) confirmation.value = '';
+      const address = document.getElementById('address').value;
+      const username = document.getElementById('username').value;
+      const request = google.script.run
         .withSuccessHandler(result => {
-          if (result.ok) google.script.host.close();
-          else showFailure(result.message);
+          if (!result.ok) {
+            showFailure(result.message);
+          } else if (confirmation) {
+            feedback.textContent = 'Аккаунт создан. Закройте окно и войдите через CashCraft → Подключиться.';
+          } else {
+            google.script.host.close();
+          }
         })
-        .withFailureHandler(() => showFailure('Не удалось связаться с Apps Script.'))
-        .connectCashCraft(document.getElementById('address').value, document.getElementById('username').value, secret);
+        .withFailureHandler(() => showFailure(confirmation
+          ? 'Не удалось подтвердить регистрацию. Попробуйте войти через «Подключиться» перед повторной попыткой.'
+          : 'Не удалось связаться с Apps Script.'));
+      if (confirmation) request.registerCashCraft(address, username, secret);
+      else request.connectCashCraft(address, username, secret);
     });
   </script>
 </body>

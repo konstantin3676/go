@@ -4,6 +4,10 @@ CashCraft помогает записывать расходы, задавать
 категориям и строить отчёты за выбранный период. Расходы можно загружать
 пакетом и переносить между приложениями через CSV.
 
+**Шаблон UI:** [настроенная Google Таблица CashCraft](https://docs.google.com/spreadsheets/d/14Wi1muhH9Ymw6rSXbdntXPp-iNmPGPz3Cq3WpEs7xzs/edit?usp=sharing).
+
+**Адрес развёрнутого бэкенда:** `https://136.234.171.86`.
+
 - [Локальный запуск](#локальный-запуск) и [проверка через Swagger](#быстрая-проверка-в-swagger)
 - [Подключение Google Таблиц](google-sheets/README.md)
 - [Публичное развёртывание с HTTPS](deploy/README.md)

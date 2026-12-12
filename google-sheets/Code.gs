@@ -6,9 +6,12 @@ const BUDGET_HEADERS = ['Категория', 'Лимит', 'Статус'];
 
 function onOpen() {
   SpreadsheetApp.getUi().createMenu('CashCraft')
+    .addItem('Зарегистрироваться', 'showCashCraftRegistration')
     .addItem('Подключиться', 'showCashCraftConnection')
     .addItem('Отправить расход', 'sendCashCraftExpense')
+    .addItem('Обновить расходы', 'refreshCashCraftExpenses')
     .addItem('Отправить бюджет', 'sendCashCraftBudget')
+    .addItem('Обновить бюджеты', 'refreshCashCraftBudgets')
     .addItem('Обновить отчёт', 'refreshCashCraftReport')
     .addItem('Импортировать CSV', 'showCashCraftCsvImport')
     .addItem('Экспортировать CSV', 'showCashCraftCsvExport')
@@ -52,8 +55,19 @@ function setupCashCraftTemplate() {
 }
 
 function showCashCraftConnection() {
-  const dialog = HtmlService.createHtmlOutputFromFile('Connect').setWidth(440).setHeight(310);
-  SpreadsheetApp.getUi().showModalDialog(dialog, 'Подключение к CashCraft');
+  showCashCraftAuthDialog_(false);
+}
+
+function showCashCraftRegistration() {
+  showCashCraftAuthDialog_(true);
+}
+
+function showCashCraftAuthDialog_(registering) {
+  const template = HtmlService.createTemplateFromFile('Connect');
+  template.registering = registering;
+  template.defaultAddress = CASHCRAFT_DEFAULT_ADDRESS;
+  const dialog = template.evaluate().setWidth(440).setHeight(registering ? 440 : 310);
+  SpreadsheetApp.getUi().showModalDialog(dialog, registering ? 'Регистрация в CashCraft' : 'Подключение к CashCraft');
 }
 
 function sendCashCraftExpense() {
@@ -62,6 +76,16 @@ function sendCashCraftExpense() {
 
 function sendCashCraftBudget() {
   runCashCraftAction_(() => sendCashCraftRow_(BUDGET_SHEET, BUDGET_HEADERS, budgetInput_, '/api/budgets'));
+}
+
+function refreshCashCraftExpenses() {
+  runCashCraftAction_(() => updateCashCraftSavedRows_(EXPENSE_SHEET, 8,
+    ['Сумма', 'Категория', 'Описание', 'Дата', 'ID'], '/api/transactions', cashCraftSavedExpense_));
+}
+
+function refreshCashCraftBudgets() {
+  runCashCraftAction_(() => updateCashCraftSavedRows_(BUDGET_SHEET, 5,
+    ['Категория', 'Лимит'], '/api/budgets', cashCraftSavedBudget_));
 }
 
 function refreshCashCraftReport() {

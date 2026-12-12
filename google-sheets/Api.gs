@@ -1,9 +1,33 @@
 const CASHCRAFT_SESSION_KEY = 'cashcraft.session';
+const CASHCRAFT_DEFAULT_ADDRESS = 'https://136.234.171.86';
 
 class CashCraftError extends Error {}
 
 function cashCraftErrorMessage_(error, fallback) {
   return error instanceof CashCraftError ? error.message : fallback;
+}
+
+function registerCashCraft(address, username, password) {
+  const unconfirmed = 'Не удалось подтвердить регистрацию. Попробуйте войти через «Подключиться» перед повторной попыткой.';
+  try {
+    const origin = cashCraftOrigin_(address);
+    if (typeof username !== 'string' || !username.trim() || typeof password !== 'string' || !password) {
+      throw new CashCraftError('Введите логин и пароль.');
+    }
+
+    const account = fetchCashCraft_(origin, '/api/auth/register', {
+      method: 'post', json: {username: username.trim(), password}, expectedStatus: 201, write: true, unconfirmed,
+      statusMessages: {
+        400: 'Проверьте формат логина и пароля.',
+        409: 'Этот логин уже занят. Выберите другой или войдите через «Подключиться».',
+        429: 'Слишком много запросов. Попробуйте позже.',
+      },
+    });
+    if (!account || typeof account.id !== 'string' || !account.id) throw new CashCraftError(unconfirmed);
+    return {ok: true};
+  } catch (error) {
+    return {ok: false, message: cashCraftErrorMessage_(error, 'Не удалось зарегистрироваться в CashCraft.')};
+  }
 }
 
 function connectCashCraft(address, username, password) {
@@ -62,7 +86,7 @@ function cashCraftOrigin_(address) {
       return 'https://' + host + (port === 443 ? '' : ':' + port);
     }
   }
-  throw new CashCraftError('Введите HTTPS-адрес Gateway без пути: например, https://203.0.113.10 или https://api.example.com.');
+  throw new CashCraftError('Введите HTTPS-адрес Gateway без пути: например, ' + CASHCRAFT_DEFAULT_ADDRESS + '.');
 }
 
 function readCashCraftSession_(properties) {
@@ -141,8 +165,9 @@ function fetchCashCraft_(origin, path, options, token, onUnauthorized) {
   }
   if (status !== options.expectedStatus) {
     if (options.write && status >= 200 && status < 300) throw new CashCraftError(unconfirmed);
+    const statusMessage = options.statusMessages && options.statusMessages[status];
     const reason = token && body && typeof body.error === 'string' && body.error.trim();
-    throw new CashCraftError(reason || 'API вернул HTTP ' + status + '.');
+    throw new CashCraftError(statusMessage || reason || 'API вернул HTTP ' + status + '.');
   }
   return body;
 }

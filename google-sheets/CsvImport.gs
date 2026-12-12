@@ -4,12 +4,14 @@ const CSV_DIALOG_MAX_BYTES = 1024 * 1024;
 const CSV_IMPORT_UNCONFIRMED = 'Не удалось подтвердить результат импорта. Часть строк могла сохраниться. ' +
   'Перед повторной отправкой проверьте список расходов через API.';
 
-function importCashCraftCsv(form) {
+function importCashCraftCsv(base64) {
   let result;
   try {
-    const file = form && form.file;
-    if (!file || typeof file.getBytes !== 'function') throw new CashCraftError('Выберите один CSV-файл.');
-    const bytes = file.getBytes();
+    if (typeof base64 !== 'string') throw new CashCraftError('Выберите один CSV-файл.');
+    if (base64.length > 4 * Math.ceil(CSV_DIALOG_MAX_BYTES / 3)) {
+      throw new CashCraftError('Размер CSV-файла превышает 1 МиБ.');
+    }
+    const bytes = base64 ? Utilities.base64Decode(base64) : [];
     if (bytes.length === 0) throw new CashCraftError('Файл пуст.');
     if (bytes.length > CSV_DIALOG_MAX_BYTES) throw new CashCraftError('Размер CSV-файла превышает 1 МиБ.');
 
